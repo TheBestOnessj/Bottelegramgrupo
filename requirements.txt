@@ -1,0 +1,4 @@
+python-telegram-bot==21.6
+psycopg[binary]==3.2.3
+aiohttp==3.10.10
+Pillow==10.4.0
