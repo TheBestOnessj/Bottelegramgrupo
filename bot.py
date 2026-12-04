@@ -349,16 +349,12 @@ def build_help_text(first_name: Optional[str] = None) -> str:
         if first_name
         else "✨ <b>Remi — Funciones del bot</b>"
     )
+    
     return (
-        f"{saludo}
-
-"
-        "<b>&gt; /start</b> — Ya estamos listos por aquí, todo en orden ✓.
-"
-        "<b>&gt; /help</b> — Revisa los módulos y comandos disponibles.
-"
-        "<b>&gt; En privado</b> — Te muestro la ayuda completa directa en el chat.
-"
+        f"{saludo}\n\n"
+        "<b>&gt; /start</b> — Ya estamos listos por aquí, todo en orden ✓.\n"
+        "<b>&gt; /help</b> — Revisa los módulos y comandos disponibles.\n"
+        "<b>&gt; En privado</b> — Te muestro la ayuda completa directa en el chat.\n"
         "<b>&gt; En grupo</b> — Te mando un acceso directo al privado para ver los módulos."
     )
 
