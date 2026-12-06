@@ -1,0 +1,5 @@
+# Dependencias de Remi Bot para Render
+# [rate-limiter] instala tambien aiolimiter, que es lo que faltaba y crasheaba el bot.
+python-telegram-bot[rate-limiter]>=20.0
+psycopg[binary]>=3.1
+aiohttp>=3.8
