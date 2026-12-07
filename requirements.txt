@@ -2,4 +2,4 @@ python-telegram-bot[rate-limiter]>=20.7
 psycopg[binary]>=3.1
 aiohttp>=3.9
 pillow>=10.0
-yt-dlp>=2024.11.0
+yt-dlp
