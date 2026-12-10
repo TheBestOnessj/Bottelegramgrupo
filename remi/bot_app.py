@@ -1133,142 +1133,201 @@ def count_modules() -> Tuple[int, int]:
     return done, len(MODULES) - done
 
 
-def _cmd_line(cmd: str) -> str:
-    """Línea «> /comando args»: comando en código (toqueable) y args en negrita."""
-    if " · " in cmd:  # varios comandos juntos: todo en código
-        return f"<code>> {html.escape(cmd)}</code>"
-    partes = cmd.split(None, 1)
-    linea = f"<code>> {html.escape(partes[0])}</code>"
-    if len(partes) > 1 and partes[1].strip():
-        linea += f" <b>{html.escape(partes[1].strip())}</b>"
-    return linea
+_MONO_WIDTH = 34  # ancho del recuadro monoespaciado (para móvil)
+
+
+def _wrap_mono(text: str, width: int = _MONO_WIDTH, indent: str = "") -> List[str]:
+    """Parte el texto en líneas del ancho del recuadro (sangría en continuaciones)."""
+    out: List[str] = []
+    for paragraph in text.split("\n"):
+        words = paragraph.split()
+        if not words:
+            out.append("")
+            continue
+        trozos: List[str] = []
+        line = ""
+        for word in words:
+            trial = f"{line} {word}".strip()
+            if len(trial) <= width - len(indent):
+                line = trial
+                continue
+            if line:
+                trozos.append(line)
+            while len(word) > width - len(indent):
+                trozos.append(word[: width - len(indent)])
+                word = word[width - len(indent) :]
+            line = word
+        if line:
+            trozos.append(line)
+        out.append(trozos[0])
+        out.extend(indent + ln for ln in trozos[1:])
+    return out
+
+
+def _pre_block(lines: List[str]) -> str:
+    """Recuadro monoespaciado de Telegram (el look de la imagen de Akami)."""
+    cuerpo: List[str] = []
+    for ln in lines:
+        if ln:
+            hanging = "  " if ln.startswith("> ") else ""
+            cuerpo.extend(_wrap_mono(ln, indent=hanging))
+        else:
+            cuerpo.append("")
+    return "<pre>" + html.escape("\n".join(cuerpo)) + "</pre>"
 
 
 def build_module_text(name: str) -> str:
-    """Ficha de un módulo estilo Akami: comandos con descripción en MAYÚSCULAS."""
+    """Ficha de un módulo en recuadro estilo Akami: > /comando y MAYÚSCULAS."""
     mod = MODULES.get(name)
     if not mod:
-        return (
-            f"\U0001f4e6 <b>» COMANDOS DISPONIBLES</b>\n"
-            f"<b>PARA {html.escape(name)} :</b>\n\n"
-            "MÓDULO DISPONIBLE EN EL BOT."
+        return _pre_block(
+            [
+                "\U0001f4e6 » COMANDOS DISPONIBLES",
+                f"PARA {name} :",
+                "",
+                "MÓDULO DISPONIBLE EN EL BOT.",
+            ]
         )
     if mod.get("action") == "quick_commands":
         return build_quick_commands_text()
     emoji = mod.get("emoji", "\U0001f4e6")
     lines = [
-        f"{emoji} <b>» COMANDOS DISPONIBLES</b>",
-        f"<b>PARA {html.escape(name)} :</b>",
+        f"{emoji} » COMANDOS DISPONIBLES",
+        f"PARA {name} :",
         "",
     ]
     if mod.get("status") != "done":
         lines += [
-            "\U0001f51c <b>PRÓXIMAMENTE</b>",
+            "\U0001f51c PRÓXIMAMENTE",
             "ESTE MÓDULO TODAVÍA NO ESTÁ EN EL BOT; LLEGARÁ PRONTO.",
         ]
-        return "\n".join(lines)
+        return _pre_block(lines)
     for cmd, ayuda in mod.get("commands") or []:
         if cmd.startswith("/"):
-            lines.append(_cmd_line(cmd))
+            lines.append(f"> {cmd}")
             if ayuda:
-                lines.append(html.escape(ayuda.strip().upper()))
+                lines.append(ayuda.strip().upper())
             lines.append("")
         else:
             # Bloque especial (listas de comandos por categorías).
-            lines.append(f"<b>{html.escape(cmd.upper())}</b>")
+            lines.append(cmd.upper())
             for ln in (ayuda or "").splitlines():
                 if ln.strip():
-                    lines.append(f"<code>{html.escape(ln.strip())}</code>")
+                    lines.append(ln.strip())
             lines.append("")
     if mod.get("examples"):
-        lines.append("\U0001f4a1 <b>EJEMPLO:</b>")
+        lines.append("\U0001f4a1 EJEMPLO:")
         for ln in mod["examples"].splitlines():
             if ln.strip():
-                lines.append(f"<code>{html.escape(ln.strip())}</code>")
+                lines.append(ln.strip())
     while lines and not lines[-1]:
         lines.pop()
-    return "\n".join(lines)
+    return _pre_block(lines)
+
+
+_QUICK_SECTIONS: List[Tuple[str, List[Tuple[str, str]]]] = [
+    ("\U0001f528 MODERACIÓN", [
+        ("banear", "BANEA; SIN DURACIÓN ES PERMANENTE."),
+        ("desbanear", "LE DEJA VOLVER A ENTRAR."),
+        ("expulsar", "LO SACA SIN BLOQUEARLO."),
+        ("silenciar", "LE QUITA EL HABLA."),
+        ("quitar_silencio", "LE DEJA ESCRIBIR DE NUEVO."),
+    ]),
+    ("⚠️ ADVERTENCIAS", [
+        ("advertir", "SUMA UNA ADVERTENCIA."),
+        ("perdonar", "QUITA UNA ADVERTENCIA."),
+        ("advertencias", "CONSULTA EL CONTADOR."),
+        ("limite_advertencias", "CAMBIA EL LÍMITE (3 POR DEFECTO)."),
+    ]),
+    ("\U0001f5d1\ufe0f LIMPIEZA", [
+        ("limpiar", "BORRA LOS ÚLTIMOS MENSAJES."),
+    ]),
+    ("\U0001f4dc REGLAS Y BIENVENIDA", [
+        ("reglas", "MUESTRA LAS REGLAS."),
+        ("poner_reglas", "GUARDA LAS REGLAS."),
+        ("borrar_reglas", "ELIMINA LAS REGLAS."),
+        ("poner_bienvenida", "MENSAJE AL ENTRAR ALGUIEN."),
+        ("borrar_bienvenida", "DESACTIVA LA BIENVENIDA."),
+        ("poner_despedida", "MENSAJE AL SALIR ALGUIEN."),
+        ("borrar_despedida", "DESACTIVA LA DESPEDIDA."),
+    ]),
+    ("\U0001f4dd NOTAS Y FILTROS", [
+        ("guardar", "GUARDA UNA NOTA."),
+        ("nota", "MUESTRA UNA NOTA."),
+        ("filtro", "RESPUESTA AUTOMÁTICA POR PALABRA."),
+        ("quitar_filtro", "ELIMINA UN FILTRO."),
+        ("filtros", "LISTA LOS FILTROS."),
+    ]),
+    ("\U0001f6e1\ufe0f GRUPO", [
+        ("administradores", "LISTA DE ADMINS."),
+        ("promover", "DA ADMIN (RESPONDE A SU MENSAJE)."),
+        ("degradar", "QUITA EL ADMIN."),
+        ("fijar", "FIJA EL MENSAJE RESPONDIDO."),
+        ("desfijar", "QUITA EL FIJADO."),
+        ("info", "DATOS DE UN USUARIO."),
+    ]),
+    ("\U0001f6e1\ufe0f PROTECCIÓN", [
+        ("bloquear", "BLOQUEA ENLACES, STICKERS, REENVÍOS…"),
+        ("desbloquear", "PERMITE ESE CONTENIDO DE NUEVO."),
+        ("bloqueos", "ESTADO DE LOS BLOQUEOS."),
+        ("antiflood", "CORTA EL FLOOD DE MENSAJES."),
+        ("prohibidas", "LISTA NEGRA DE PALABRAS."),
+    ]),
+    ("✅ VERIFICACIÓN Y ACCESO", [
+        ("verificacion", "CAPTCHA PARA NUEVOS MIEMBROS."),
+        ("canal_obligatorio", "EXIGIR UN CANAL PARA ESCRIBIR."),
+    ]),
+    ("\U0001f3db\ufe0f FEDERACIONES", [
+        ("crear_federacion", "BANEOS COMPARTIDOS ENTRE GRUPOS."),
+        ("fed_banear", "BANEA EN TODOS LOS GRUPOS DE LA FED."),
+        ("fed_info", "DATOS DE LA FEDERACIÓN."),
+    ]),
+    ("⚙️ CONFIGURACIÓN", [
+        ("registros", "CANAL DE LOGS DEL GRUPO."),
+        ("modo_nocturno", "SILENCIO AUTOMÁTICO POR LA NOCHE."),
+        ("desactivar", "APAGA UN COMANDO EN EL GRUPO."),
+        ("activar", "LO VUELVE A PERMITIR."),
+        ("idioma", "CAMBIA EL IDIOMA DEL BOT."),
+    ]),
+    ("\U0001f4ca EXTRAS", [
+        ("q", "MENSAJE A STICKER CITA."),
+        ("kang", "GUARDA UN STICKER EN TU PACK."),
+        ("pack", "ENLACE A TU PACK DE STICKERS."),
+        ("traducir", "TRADUCE TEXTOS."),
+        ("stats", "ACTIVIDAD Y TOP DEL GRUPO."),
+        ("pareja", "LA PAREJA DEL DÍA."),
+        ("conectar", "PANEL REMOTO EN PRIVADO."),
+    ]),
+    ("\U0001f3b2 JUEGOS", [
+        ("verdad · /reto · /verdadoreto", "JUEGOS DE GRUPO."),
+        ("anuncio", "ANUNCIO MENCIONANDO A LOS ACTIVOS."),
+    ]),
+    ("\U0001f4e8 AYUDA", [
+        ("reportar", "MENCIONA A LOS ADMINISTRADORES."),
+        ("feedback", "COMENTARIOS PARA EL EQUIPO."),
+        ("sugerir", "SUGERIR FUNCIONES NUEVAS."),
+        ("bug", "REPORTAR ERRORES."),
+    ]),
+]
 
 
 def build_quick_commands_text() -> str:
-    """Lista rápida con todos los comandos que ya funcionan de verdad."""
-    return (
-        "\U0001f6e0\ufe0f <b>» COMANDOS DISPONIBLES</b>\n"
-        "<b>PARA Administración :</b>\n\n"
-        "\U0001f528 <b>MODERACIÓN</b>\n"
-        "<code>> /banear</code> <b>BANEA; SIN DURACIÓN ES PERMANENTE.</b>\n"
-        "<code>> /desbanear</code> <b>LE DEJA VOLVER A ENTRAR.</b>\n"
-        "<code>> /expulsar</code> <b>LO SACA SIN BLOQUEARLO.</b>\n"
-        "<code>> /silenciar</code> <b>LE QUITA EL HABLA.</b>\n"
-        "<code>> /quitar_silencio</code> <b>LE DEJA ESCRIBIR DE NUEVO.</b>\n\n"
-        "⚠️ <b>ADVERTENCIAS</b>\n"
-        "<code>> /advertir</code> <b>SUMA UNA ADVERTENCIA.</b>\n"
-        "<code>> /perdonar</code> <b>QUITA UNA ADVERTENCIA.</b>\n"
-        "<code>> /advertencias</code> <b>CONSULTA EL CONTADOR.</b>\n"
-        "<code>> /limite_advertencias</code> <b>CAMBIA EL LÍMITE (3 POR DEFECTO).</b>\n\n"
-        "\U0001f5d1\ufe0f <b>LIMPIEZA</b>\n"
-        "<code>> /limpiar</code> <b>BORRA LOS ÚLTIMOS MENSAJES.</b>\n\n"
-        "\U0001f4dc <b>REGLAS Y BIENVENIDA</b>\n"
-        "<code>> /reglas</code> <b>MUESTRA LAS REGLAS.</b>\n"
-        "<code>> /poner_reglas</code> <b>GUARDA LAS REGLAS.</b>\n"
-        "<code>> /borrar_reglas</code> <b>ELIMINA LAS REGLAS.</b>\n"
-        "<code>> /poner_bienvenida</code> <b>MENSAJE AL ENTRAR ALGUIEN.</b>\n"
-        "<code>> /borrar_bienvenida</code> <b>DESACTIVA LA BIENVENIDA.</b>\n"
-        "<code>> /poner_despedida</code> <b>MENSAJE AL SALIR ALGUIEN.</b>\n"
-        "<code>> /borrar_despedida</code> <b>DESACTIVA LA DESPEDIDA.</b>\n\n"
-        "\U0001f4dd <b>NOTAS Y FILTROS</b>\n"
-        "<code>> /guardar</code> <b>GUARDA UNA NOTA.</b>\n"
-        "<code>> /nota</code> <b>MUESTRA UNA NOTA.</b>\n"
-        "<code>> /filtro</code> <b>RESPUESTA AUTOMÁTICA POR PALABRA.</b>\n"
-        "<code>> /quitar_filtro</code> <b>ELIMINA UN FILTRO.</b>\n"
-        "<code>> /filtros</code> <b>LISTA LOS FILTROS.</b>\n\n"
-        "\U0001f6e1\ufe0f <b>GRUPO</b>\n"
-        "<code>> /administradores</code> <b>LISTA DE ADMINS.</b>\n"
-        "<code>> /promover</code> <b>DA ADMIN (RESPONDE A SU MENSAJE).</b>\n"
-        "<code>> /degradar</code> <b>QUITA EL ADMIN.</b>\n"
-        "<code>> /fijar</code> <b>FIJA EL MENSAJE RESPONDIDO.</b>\n"
-        "<code>> /desfijar</code> <b>QUITA EL FIJADO.</b>\n"
-        "<code>> /info</code> <b>DATOS DE UN USUARIO.</b>\n\n"
-        "\U0001f6e1\ufe0f <b>PROTECCIÓN</b>\n"
-        "<code>> /bloquear</code> <b>BLOQUEA ENLACES, STICKERS, REENVÍOS…</b>\n"
-        "<code>> /desbloquear</code> <b>PERMITE ESE CONTENIDO DE NUEVO.</b>\n"
-        "<code>> /bloqueos</code> <b>ESTADO DE LOS BLOQUEOS.</b>\n"
-        "<code>> /antiflood</code> <b>CORTA EL FLOOD DE MENSAJES.</b>\n"
-        "<code>> /prohibidas</code> <b>LISTA NEGRA DE PALABRAS.</b>\n\n"
-        "✅ <b>VERIFICACIÓN Y ACCESO</b>\n"
-        "<code>> /verificacion</code> <b>CAPTCHA PARA NUEVOS MIEMBROS.</b>\n"
-        "<code>> /canal_obligatorio</code> <b>EXIGIR UN CANAL PARA ESCRIBIR.</b>\n\n"
-        "\U0001f3db\ufe0f <b>FEDERACIONES</b>\n"
-        "<code>> /crear_federacion</code> <b>BANEOS COMPARTIDOS ENTRE GRUPOS.</b>\n"
-        "<code>> /fed_banear</code> <b>BANEA EN TODOS LOS GRUPOS DE LA FED.</b>\n"
-        "<code>> /fed_info</code> <b>DATOS DE LA FEDERACIÓN.</b>\n\n"
-        "⚙️ <b>CONFIGURACIÓN</b>\n"
-        "<code>> /registros</code> <b>CANAL DE LOGS DEL GRUPO.</b>\n"
-        "<code>> /modo_nocturno</code> <b>SILENCIO AUTOMÁTICO POR LA NOCHE.</b>\n"
-        "<code>> /desactivar</code> <b>APAGA UN COMANDO EN EL GRUPO.</b>\n"
-        "<code>> /activar</code> <b>LO VUELVE A PERMITIR.</b>\n"
-        "<code>> /idioma</code> <b>ESPAÑOL, INGLÉS O PORTUGUÉS.</b>\n\n"
-        "\U0001f4ca <b>EXTRAS</b>\n"
-        "<code>> /q</code> <b>CONVIERTE UN MENSAJE EN STICKER CITA.</b>\n"
-        "<code>> /kang</code> <b>GUARDA UN STICKER EN TU PACK.</b>\n"
-        "<code>> /pack</code> <b>ENLACE A TU PACK DE STICKERS.</b>\n"
-        "<code>> /traducir</code> <b>TRADUCE TEXTOS AL IDIOMA QUE QUIERAS.</b>\n"
-        "<code>> /stats</code> <b>ACTIVIDAD Y TOP DEL GRUPO.</b>\n"
-        "<code>> /pareja</code> <b>LA PAREJA DEL DÍA.</b>\n"
-        "<code>> /conectar</code> <b>PANEL REMOTO EN PRIVADO.</b>\n\n"
-        "\U0001f3b2 <b>JUEGOS</b>\n"
-        "<code>> /verdad</code> <code>/reto</code> <code>/verdadoreto</code> <b>JUEGOS DE GRUPO.</b>\n"
-        "<code>> /anuncio</code> <b>ANUNCIO MENCIONANDO A LOS ACTIVOS.</b>\n\n"
-        "\U0001f4e8 <b>AYUDA</b>\n"
-        "<code>> /reportar</code> <b>MENCIONA A LOS ADMINISTRADORES.</b>\n"
-        "<code>> /feedback</code> <b>COMENTARIOS PARA EL EQUIPO.</b>\n"
-        "<code>> /sugerir</code> <b>SUGERIR FUNCIONES NUEVAS.</b>\n"
-        "<code>> /bug</code> <b>REPORTAR ERRORES.</b>\n\n"
-        "\U0001f4a1 <b>TRUCO:</b> RESPONDE AL MENSAJE DEL USUARIO PARA APLICAR LA "
-        "ACCIÓN, O ESCRIBE SU @USUARIO O ID.\n"
-        "LAS DURACIONES ACEPTAN <code>30m</code>, <code>2h</code>, "
-        "<code>1d</code>, <code>1w</code>."
+    """Lista rápida con todos los comandos, en el mismo recuadro Akami."""
+    lines: List[str] = [
+        "\U0001f6e0\ufe0f » COMANDOS DISPONIBLES",
+        "PARA Administración :",
+        "",
+    ]
+    for titulo, comandos in _QUICK_SECTIONS:
+        lines.append(titulo)
+        for cmd, desc in comandos:
+            lines.append(f"> /{cmd} — {desc}")
+        lines.append("")
+    lines.append(
+        "\U0001f4a1 TRUCO: RESPONDE AL MENSAJE DEL USUARIO "
+        "O ESCRIBE SU @USUARIO O ID."
     )
+    return _pre_block(lines)
 
 # ==============================================================================
 # 11. MENÚ DE AYUDA (/inicio, /ayuda)
