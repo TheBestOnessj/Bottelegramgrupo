@@ -1133,9 +1133,6 @@ def count_modules() -> Tuple[int, int]:
     return done, len(MODULES) - done
 
 
-_MONO_WIDTH = 34  # ancho del recuadro monoespaciado (para móvil)
-
-
 _DESC_COL = 33   # columna donde empieza la descripción (como en Akami)
 _DESC_W = 14     # ancho de la columna de descripción (líneas cortas)
 _MONO_MAX = 47   # ancho máximo del recuadro (para que quepa en móvil)
@@ -1535,10 +1532,111 @@ async def cmd_help(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         reply_markup=build_functions_keyboard(0),
     )
 
+# ---------------------- Imagen de módulo (estilo tabla) ----------------------
+_MODULE_IMG_CACHE: Dict[str, List[bytes]] = {}
+
+
+def module_has_image(name: str) -> bool:
+    mod = MODULES.get(name)
+    return bool(
+        mod
+        and mod.get("status") == "done"
+        and not mod.get("action")
+        and mod.get("commands")
+    )
+
+
+async def _module_images(name: str) -> List[bytes]:
+    if name not in _MODULE_IMG_CACHE:
+        from remi.help_image import render_module_images
+
+        _MODULE_IMG_CACHE[name] = await asyncio.to_thread(
+            render_module_images, name, MODULES[name]["commands"]
+        )
+    return _MODULE_IMG_CACHE[name]
+
+
+def _module_caption(name: str) -> str:
+    mod = MODULES[name]
+    text = f"{mod.get('emoji', '📦')} <b>{html.escape(name)}</b>\n\n{mod['desc']}"
+    if mod.get("examples"):
+        text += f"\n\n💡 <b>Ejemplo:</b> <code>{html.escape(mod['examples'])}</code>"
+    return text[:1000]
+
+
+async def context_bot_send_text(query, text: str, reply_markup=None) -> None:
+    msg = query.message
+    await query.get_bot().send_message(
+        chat_id=msg.chat_id,
+        text=text,
+        parse_mode=ParseMode.HTML,
+        reply_markup=reply_markup,
+        message_thread_id=getattr(msg, "message_thread_id", None),
+    )
+
+
+async def _show_module_image(query, page: int, name: str, img_page: int = 0) -> None:
+    """Muestra la tabla del módulo como imagen (con paginación si es larga)."""
+    from telegram import InputMediaPhoto
+
+    images = await _module_images(name)
+    img_page = max(0, min(img_page, len(images) - 1))
+    nav: List[InlineKeyboardButton] = []
+    if len(images) > 1:
+        nav = [
+            InlineKeyboardButton(
+                "◁", callback_data=f"mp:{page}:{name}:{(img_page - 1) % len(images)}"
+            ),
+            InlineKeyboardButton(f"{img_page + 1}/{len(images)}", callback_data="noop"),
+            InlineKeyboardButton(
+                "▷", callback_data=f"mp:{page}:{name}:{(img_page + 1) % len(images)}"
+            ),
+        ]
+    rows = [nav] if nav else []
+    rows.append([InlineKeyboardButton("⬅ Volver a funciones", callback_data=f"funcs:{page}")])
+    kb = InlineKeyboardMarkup(rows)
+    caption = _module_caption(name)
+
+    msg = query.message
+    if msg and msg.photo:
+        try:
+            await query.edit_message_media(
+                media=InputMediaPhoto(
+                    media=images[img_page], caption=caption, parse_mode=ParseMode.HTML
+                ),
+                reply_markup=kb,
+            )
+        except BadRequest as exc:
+            if "message is not modified" not in str(exc).lower():
+                raise
+        return
+    try:
+        await msg.delete()
+    except TelegramError:
+        pass
+    await query.get_bot().send_photo(
+        chat_id=msg.chat_id,
+        photo=images[img_page],
+        caption=caption,
+        parse_mode=ParseMode.HTML,
+        reply_markup=kb,
+        message_thread_id=getattr(msg, "message_thread_id", None),
+    )
+
+
 async def _update_menu_message(
     query, text: str, reply_markup: Optional[InlineKeyboardMarkup] = None
 ) -> None:
     msg = query.message
+    # Si el mensaje es la imagen de un módulo, no se puede convertir en texto:
+    # se borra y se manda el menú como mensaje nuevo.
+    if msg and msg.photo:
+        try:
+            await msg.delete()
+        except TelegramError:
+            pass
+        await context_bot_send_text(query, text, reply_markup)
+        return
     has_media = bool(msg and (msg.animation or msg.video or msg.document or msg.photo))
     try:
         if has_media:
@@ -1639,10 +1737,24 @@ async def on_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
                 build_functions_text(user.first_name if user else None, page=page),
                 reply_markup=build_functions_keyboard(page),
             )
+        elif data == "noop":
+            await query.answer()
+        elif data.startswith("mp:"):
+            _, page_str, rest = data.split(":", 2)
+            mod_name, _, ip = rest.rpartition(":")
+            await query.answer()
+            if module_has_image(mod_name):
+                await _show_module_image(query, int(page_str), mod_name, int(ip))
         elif data.startswith("mod:"):
             _, page_str, mod_name = data.split(":", 2)
             page = int(page_str)
             await query.answer()
+            if mod_name != "FAQ" and module_has_image(mod_name):
+                try:
+                    await _show_module_image(query, page, mod_name, 0)
+                    return
+                except Exception as exc:
+                    logger.warning("Imagen de módulo falló (%s): %s", mod_name, exc)
             if mod_name == "FAQ":
                 text = FAQ_TEXT
                 back_data = "start"
