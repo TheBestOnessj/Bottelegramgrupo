@@ -1136,8 +1136,13 @@ def count_modules() -> Tuple[int, int]:
 _MONO_WIDTH = 34  # ancho del recuadro monoespaciado (para móvil)
 
 
-def _wrap_mono(text: str, width: int = _MONO_WIDTH, indent: str = "") -> List[str]:
-    """Parte el texto en líneas del ancho del recuadro (sangría en continuaciones)."""
+_DESC_COL = 33   # columna donde empieza la descripción (como en Akami)
+_DESC_W = 14     # ancho de la columna de descripción (líneas cortas)
+_MONO_MAX = 47   # ancho máximo del recuadro (para que quepa en móvil)
+
+
+def _wrap_mono(text: str, width: int, indent: str = "") -> List[str]:
+    """Parte el texto en líneas del ancho dado (sangría en continuaciones)."""
     out: List[str] = []
     for paragraph in text.split("\n"):
         words = paragraph.split()
@@ -1166,18 +1171,25 @@ def _wrap_mono(text: str, width: int = _MONO_WIDTH, indent: str = "") -> List[st
 
 def _pre_block(lines: List[str]) -> str:
     """Recuadro monoespaciado de Telegram (el look de la imagen de Akami)."""
-    cuerpo: List[str] = []
-    for ln in lines:
-        if ln:
-            hanging = "  " if ln.startswith("> ") else ""
-            cuerpo.extend(_wrap_mono(ln, indent=hanging))
-        else:
-            cuerpo.append("")
-    return "<pre>" + html.escape("\n".join(cuerpo)) + "</pre>"
+    return "<pre>" + html.escape("\n".join(lines)) + "</pre>"
+
+
+def _row_two_col(cmd_line: str, desc: str, col: int = _DESC_COL, width: int = _DESC_W) -> List[str]:
+    """Fila de la tabla: comando a la izquierda y descripción a la derecha."""
+    desc_lines = _wrap_mono((desc or "").strip().upper(), width) if desc else []
+    rows: List[str] = []
+    if desc_lines and len(cmd_line) < col:
+        rows.append(cmd_line.ljust(col) + desc_lines[0])
+        resto = desc_lines[1:]
+    else:
+        rows.append(cmd_line)
+        resto = desc_lines
+    rows.extend(" " * col + ln for ln in resto)
+    return rows
 
 
 def build_module_text(name: str) -> str:
-    """Ficha de un módulo en recuadro estilo Akami: > /comando y MAYÚSCULAS."""
+    """Ficha de un módulo en recuadro estilo Akami: comando | descripción."""
     mod = MODULES.get(name)
     if not mod:
         return _pre_block(
@@ -1197,122 +1209,125 @@ def build_module_text(name: str) -> str:
         "",
     ]
     if mod.get("status") != "done":
-        lines += [
-            "\U0001f51c PRÓXIMAMENTE",
-            "ESTE MÓDULO TODAVÍA NO ESTÁ EN EL BOT; LLEGARÁ PRONTO.",
-        ]
+        lines.append("\U0001f51c PRÓXIMAMENTE")
+        lines.extend(
+            _wrap_mono(
+                "ESTE MÓDULO TODAVÍA NO ESTÁ EN EL BOT; LLEGARÁ PRONTO.", _MONO_MAX
+            )
+        )
         return _pre_block(lines)
     for cmd, ayuda in mod.get("commands") or []:
         if cmd.startswith("/"):
-            lines.append(f"> {cmd}")
-            if ayuda:
-                lines.append(ayuda.strip().upper())
+            lines.extend(_row_two_col(f"> {cmd}", ayuda))
             lines.append("")
         else:
             # Bloque especial (listas de comandos por categorías).
             lines.append(cmd.upper())
             for ln in (ayuda or "").splitlines():
                 if ln.strip():
-                    lines.append(ln.strip())
+                    lines.extend(_wrap_mono(ln.strip(), _MONO_MAX))
             lines.append("")
     if mod.get("examples"):
         lines.append("\U0001f4a1 EJEMPLO:")
         for ln in mod["examples"].splitlines():
             if ln.strip():
-                lines.append(ln.strip())
+                lines.extend(_wrap_mono(ln.strip(), _MONO_MAX))
     while lines and not lines[-1]:
         lines.pop()
     return _pre_block(lines)
 
 
+_QUICK_COL = 24   # columna de la lista rápida (comandos más cortos)
+_QUICK_DESC = 22  # ancho de descripción de la lista rápida
+
 _QUICK_SECTIONS: List[Tuple[str, List[Tuple[str, str]]]] = [
     ("\U0001f528 MODERACIÓN", [
-        ("banear", "BANEA; SIN DURACIÓN ES PERMANENTE."),
-        ("desbanear", "LE DEJA VOLVER A ENTRAR."),
-        ("expulsar", "LO SACA SIN BLOQUEARLO."),
+        ("banear", "BANEA; ES PERMANENTE."),
+        ("desbanear", "LE DEJA VOLVER."),
+        ("expulsar", "LO SACA SIN BLOQUEO."),
         ("silenciar", "LE QUITA EL HABLA."),
-        ("quitar_silencio", "LE DEJA ESCRIBIR DE NUEVO."),
+        ("quitar_silencio", "LE DEJA HABLAR."),
     ]),
     ("⚠️ ADVERTENCIAS", [
-        ("advertir", "SUMA UNA ADVERTENCIA."),
-        ("perdonar", "QUITA UNA ADVERTENCIA."),
-        ("advertencias", "CONSULTA EL CONTADOR."),
-        ("limite_advertencias", "CAMBIA EL LÍMITE (3 POR DEFECTO)."),
+        ("advertir", "SUMA ADVERTENCIA."),
+        ("perdonar", "QUITA ADVERTENCIA."),
+        ("advertencias", "VE EL CONTADOR."),
+        ("limite_advertencias", "CAMBIA EL LÍMITE."),
     ]),
     ("\U0001f5d1\ufe0f LIMPIEZA", [
-        ("limpiar", "BORRA LOS ÚLTIMOS MENSAJES."),
+        ("limpiar", "BORRA MENSAJES."),
     ]),
     ("\U0001f4dc REGLAS Y BIENVENIDA", [
         ("reglas", "MUESTRA LAS REGLAS."),
         ("poner_reglas", "GUARDA LAS REGLAS."),
         ("borrar_reglas", "ELIMINA LAS REGLAS."),
-        ("poner_bienvenida", "MENSAJE AL ENTRAR ALGUIEN."),
-        ("borrar_bienvenida", "DESACTIVA LA BIENVENIDA."),
-        ("poner_despedida", "MENSAJE AL SALIR ALGUIEN."),
-        ("borrar_despedida", "DESACTIVA LA DESPEDIDA."),
+        ("poner_bienvenida", "MENSAJE AL ENTRAR."),
+        ("borrar_bienvenida", "DESACTIVA BIENVENIDA."),
+        ("poner_despedida", "MENSAJE AL SALIR."),
+        ("borrar_despedida", "DESACTIVA DESPEDIDA."),
     ]),
     ("\U0001f4dd NOTAS Y FILTROS", [
         ("guardar", "GUARDA UNA NOTA."),
         ("nota", "MUESTRA UNA NOTA."),
-        ("filtro", "RESPUESTA AUTOMÁTICA POR PALABRA."),
+        ("filtro", "RESPUESTA POR PALABRA."),
         ("quitar_filtro", "ELIMINA UN FILTRO."),
         ("filtros", "LISTA LOS FILTROS."),
     ]),
     ("\U0001f6e1\ufe0f GRUPO", [
         ("administradores", "LISTA DE ADMINS."),
-        ("promover", "DA ADMIN (RESPONDE A SU MENSAJE)."),
+        ("promover", "DA ADMIN."),
         ("degradar", "QUITA EL ADMIN."),
-        ("fijar", "FIJA EL MENSAJE RESPONDIDO."),
+        ("fijar", "FIJA EL MENSAJE."),
         ("desfijar", "QUITA EL FIJADO."),
-        ("info", "DATOS DE UN USUARIO."),
+        ("info", "DATOS DE USUARIO."),
     ]),
     ("\U0001f6e1\ufe0f PROTECCIÓN", [
-        ("bloquear", "BLOQUEA ENLACES, STICKERS, REENVÍOS…"),
-        ("desbloquear", "PERMITE ESE CONTENIDO DE NUEVO."),
-        ("bloqueos", "ESTADO DE LOS BLOQUEOS."),
-        ("antiflood", "CORTA EL FLOOD DE MENSAJES."),
-        ("prohibidas", "LISTA NEGRA DE PALABRAS."),
+        ("bloquear", "BLOQUEA CONTENIDO."),
+        ("desbloquear", "LO PERMITE OTRA VEZ."),
+        ("bloqueos", "ESTADO DE BLOQUEOS."),
+        ("antiflood", "CORTA EL FLOOD."),
+        ("prohibidas", "LISTA NEGRA."),
     ]),
     ("✅ VERIFICACIÓN Y ACCESO", [
-        ("verificacion", "CAPTCHA PARA NUEVOS MIEMBROS."),
-        ("canal_obligatorio", "EXIGIR UN CANAL PARA ESCRIBIR."),
+        ("verificacion", "CAPTCHA DE ACCESO."),
+        ("canal_obligatorio", "EXIGE UN CANAL."),
     ]),
     ("\U0001f3db\ufe0f FEDERACIONES", [
-        ("crear_federacion", "BANEOS COMPARTIDOS ENTRE GRUPOS."),
-        ("fed_banear", "BANEA EN TODOS LOS GRUPOS DE LA FED."),
-        ("fed_info", "DATOS DE LA FEDERACIÓN."),
+        ("crear_federacion", "BANEOS COMPARTIDOS."),
+        ("fed_banear", "BANEA EN TODA LA FED."),
+        ("fed_info", "DATOS DE LA FED."),
     ]),
     ("⚙️ CONFIGURACIÓN", [
-        ("registros", "CANAL DE LOGS DEL GRUPO."),
-        ("modo_nocturno", "SILENCIO AUTOMÁTICO POR LA NOCHE."),
-        ("desactivar", "APAGA UN COMANDO EN EL GRUPO."),
+        ("registros", "CANAL DE LOGS."),
+        ("modo_nocturno", "SILENCIO POR NOCHE."),
+        ("desactivar", "APAGA UN COMANDO."),
         ("activar", "LO VUELVE A PERMITIR."),
-        ("idioma", "CAMBIA EL IDIOMA DEL BOT."),
+        ("idioma", "CAMBIA EL IDIOMA."),
     ]),
     ("\U0001f4ca EXTRAS", [
-        ("q", "MENSAJE A STICKER CITA."),
-        ("kang", "GUARDA UN STICKER EN TU PACK."),
-        ("pack", "ENLACE A TU PACK DE STICKERS."),
+        ("q", "MENSAJE A STICKER."),
+        ("kang", "GUARDA STICKERS."),
+        ("pack", "TU PACK DE STICKERS."),
         ("traducir", "TRADUCE TEXTOS."),
-        ("stats", "ACTIVIDAD Y TOP DEL GRUPO."),
+        ("stats", "ACTIVIDAD DEL GRUPO."),
         ("pareja", "LA PAREJA DEL DÍA."),
-        ("conectar", "PANEL REMOTO EN PRIVADO."),
+        ("conectar", "PANEL EN PRIVADO."),
     ]),
     ("\U0001f3b2 JUEGOS", [
         ("verdad · /reto · /verdadoreto", "JUEGOS DE GRUPO."),
-        ("anuncio", "ANUNCIO MENCIONANDO A LOS ACTIVOS."),
+        ("anuncio", "MENCIONA ACTIVOS."),
     ]),
     ("\U0001f4e8 AYUDA", [
-        ("reportar", "MENCIONA A LOS ADMINISTRADORES."),
-        ("feedback", "COMENTARIOS PARA EL EQUIPO."),
-        ("sugerir", "SUGERIR FUNCIONES NUEVAS."),
+        ("reportar", "AVISA A LOS ADMINS."),
+        ("feedback", "COMENTARIOS AL EQUIPO."),
+        ("sugerir", "SUGERIR FUNCIONES."),
         ("bug", "REPORTAR ERRORES."),
     ]),
 ]
 
 
 def build_quick_commands_text() -> str:
-    """Lista rápida con todos los comandos, en el mismo recuadro Akami."""
+    """Lista rápida con todos los comandos, en el mismo recuadro a dos columnas."""
     lines: List[str] = [
         "\U0001f6e0\ufe0f » COMANDOS DISPONIBLES",
         "PARA Administración :",
@@ -1321,11 +1336,14 @@ def build_quick_commands_text() -> str:
     for titulo, comandos in _QUICK_SECTIONS:
         lines.append(titulo)
         for cmd, desc in comandos:
-            lines.append(f"> /{cmd} — {desc}")
+            lines.extend(_row_two_col(f"> /{cmd}", desc, _QUICK_COL, _QUICK_DESC))
         lines.append("")
-    lines.append(
-        "\U0001f4a1 TRUCO: RESPONDE AL MENSAJE DEL USUARIO "
-        "O ESCRIBE SU @USUARIO O ID."
+    lines.extend(
+        _wrap_mono(
+            "\U0001f4a1 TRUCO: RESPONDE AL MENSAJE DEL USUARIO "
+            "O ESCRIBE SU @USUARIO O ID.",
+            _MONO_MAX,
+        )
     )
     return _pre_block(lines)
 
