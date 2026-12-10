@@ -1133,121 +1133,219 @@ def count_modules() -> Tuple[int, int]:
     return done, len(MODULES) - done
 
 
+_MONO_WIDTH = 34  # ancho del recuadro monoespaciado (para móvil)
+
+
+_DESC_COL = 33   # columna donde empieza la descripción (como en Akami)
+_DESC_W = 14     # ancho de la columna de descripción (líneas cortas)
+_MONO_MAX = 47   # ancho máximo del recuadro (para que quepa en móvil)
+
+
+def _wrap_mono(text: str, width: int, indent: str = "") -> List[str]:
+    """Parte el texto en líneas del ancho dado (sangría en continuaciones)."""
+    out: List[str] = []
+    for paragraph in text.split("\n"):
+        words = paragraph.split()
+        if not words:
+            out.append("")
+            continue
+        trozos: List[str] = []
+        line = ""
+        for word in words:
+            trial = f"{line} {word}".strip()
+            if len(trial) <= width - len(indent):
+                line = trial
+                continue
+            if line:
+                trozos.append(line)
+            while len(word) > width - len(indent):
+                trozos.append(word[: width - len(indent)])
+                word = word[width - len(indent) :]
+            line = word
+        if line:
+            trozos.append(line)
+        out.append(trozos[0])
+        out.extend(indent + ln for ln in trozos[1:])
+    return out
+
+
+def _pre_block(lines: List[str]) -> str:
+    """Recuadro monoespaciado de Telegram (el look de la imagen de Akami)."""
+    return "<pre>" + html.escape("\n".join(lines)) + "</pre>"
+
+
+def _row_two_col(cmd_line: str, desc: str, col: int = _DESC_COL, width: int = _DESC_W) -> List[str]:
+    """Fila de la tabla: comando a la izquierda y descripción a la derecha."""
+    desc_lines = _wrap_mono((desc or "").strip().upper(), width) if desc else []
+    rows: List[str] = []
+    if desc_lines and len(cmd_line) < col:
+        rows.append(cmd_line.ljust(col) + desc_lines[0])
+        resto = desc_lines[1:]
+    else:
+        rows.append(cmd_line)
+        resto = desc_lines
+    rows.extend(" " * col + ln for ln in resto)
+    return rows
+
+
 def build_module_text(name: str) -> str:
-    """Ficha de un módulo: qué hace, cómo se usa y ejemplos (solo si existe)."""
+    """Ficha de un módulo en recuadro estilo Akami: comando | descripción."""
     mod = MODULES.get(name)
     if not mod:
-        return f"📦 <b>{html.escape(name)}</b>\n\nMódulo disponible en el bot."
+        return _pre_block(
+            [
+                "\U0001f4e6 » COMANDOS DISPONIBLES",
+                f"PARA {name} :",
+                "",
+                "MÓDULO DISPONIBLE EN EL BOT.",
+            ]
+        )
     if mod.get("action") == "quick_commands":
         return build_quick_commands_text()
-    emoji = mod.get("emoji", "📦")
-    disponible = mod.get("status") == "done"
-    estado = "✅ Disponible" if disponible else "🔜 Próximamente"
-    lines = [f"{emoji} <b>{html.escape(name)}</b>", f"<i>{estado}</i>", "", mod["desc"]]
-    if disponible:
-        commands = mod.get("commands") or []
-        if commands:
+    emoji = mod.get("emoji", "\U0001f4e6")
+    lines = [
+        f"{emoji} » COMANDOS DISPONIBLES",
+        f"PARA {name} :",
+        "",
+    ]
+    if mod.get("status") != "done":
+        lines.append("\U0001f51c PRÓXIMAMENTE")
+        lines.extend(
+            _wrap_mono(
+                "ESTE MÓDULO TODAVÍA NO ESTÁ EN EL BOT; LLEGARÁ PRONTO.", _MONO_MAX
+            )
+        )
+        return _pre_block(lines)
+    for cmd, ayuda in mod.get("commands") or []:
+        if cmd.startswith("/"):
+            lines.extend(_row_two_col(f"> {cmd}", ayuda))
             lines.append("")
-            lines.append("📌 <b>Cómo funciona:</b>")
-            for cmd, ayuda in commands:
-                if cmd.startswith("/"):
-                    lines.append(f"• <code>{cmd}</code>")
-                    lines.append(f"   <i>{ayuda}</i>")
-                else:
-                    lines.append("")
-                    lines.append(f"<b>{html.escape(cmd)}</b>")
-                    lines.append(f"<i>{ayuda}</i>")
-        if mod.get("examples"):
-            lines += ["", "💡 <b>Ejemplo:</b>", f"<code>{mod['examples']}</code>"]
-    else:
-        lines += [
-            "",
-            "⏳ <i>Este módulo todavía no está en el bot.</i>",
-            "¡Llegará pronto! Mientras tanto puedes usar los módulos marcados con ✅.",
-        ]
-    return "\n".join(lines)
+        else:
+            # Bloque especial (listas de comandos por categorías).
+            lines.append(cmd.upper())
+            for ln in (ayuda or "").splitlines():
+                if ln.strip():
+                    lines.extend(_wrap_mono(ln.strip(), _MONO_MAX))
+            lines.append("")
+    if mod.get("examples"):
+        lines.append("\U0001f4a1 EJEMPLO:")
+        for ln in mod["examples"].splitlines():
+            if ln.strip():
+                lines.extend(_wrap_mono(ln.strip(), _MONO_MAX))
+    while lines and not lines[-1]:
+        lines.pop()
+    return _pre_block(lines)
+
+
+_QUICK_COL = 24   # columna de la lista rápida (comandos más cortos)
+_QUICK_DESC = 22  # ancho de descripción de la lista rápida
+
+_QUICK_SECTIONS: List[Tuple[str, List[Tuple[str, str]]]] = [
+    ("\U0001f528 MODERACIÓN", [
+        ("banear", "BANEA; ES PERMANENTE."),
+        ("desbanear", "LE DEJA VOLVER."),
+        ("expulsar", "LO SACA SIN BLOQUEO."),
+        ("silenciar", "LE QUITA EL HABLA."),
+        ("quitar_silencio", "LE DEJA HABLAR."),
+    ]),
+    ("⚠️ ADVERTENCIAS", [
+        ("advertir", "SUMA ADVERTENCIA."),
+        ("perdonar", "QUITA ADVERTENCIA."),
+        ("advertencias", "VE EL CONTADOR."),
+        ("limite_advertencias", "CAMBIA EL LÍMITE."),
+    ]),
+    ("\U0001f5d1\ufe0f LIMPIEZA", [
+        ("limpiar", "BORRA MENSAJES."),
+    ]),
+    ("\U0001f4dc REGLAS Y BIENVENIDA", [
+        ("reglas", "MUESTRA LAS REGLAS."),
+        ("poner_reglas", "GUARDA LAS REGLAS."),
+        ("borrar_reglas", "ELIMINA LAS REGLAS."),
+        ("poner_bienvenida", "MENSAJE AL ENTRAR."),
+        ("borrar_bienvenida", "DESACTIVA BIENVENIDA."),
+        ("poner_despedida", "MENSAJE AL SALIR."),
+        ("borrar_despedida", "DESACTIVA DESPEDIDA."),
+    ]),
+    ("\U0001f4dd NOTAS Y FILTROS", [
+        ("guardar", "GUARDA UNA NOTA."),
+        ("nota", "MUESTRA UNA NOTA."),
+        ("filtro", "RESPUESTA POR PALABRA."),
+        ("quitar_filtro", "ELIMINA UN FILTRO."),
+        ("filtros", "LISTA LOS FILTROS."),
+    ]),
+    ("\U0001f6e1\ufe0f GRUPO", [
+        ("administradores", "LISTA DE ADMINS."),
+        ("promover", "DA ADMIN."),
+        ("degradar", "QUITA EL ADMIN."),
+        ("fijar", "FIJA EL MENSAJE."),
+        ("desfijar", "QUITA EL FIJADO."),
+        ("info", "DATOS DE USUARIO."),
+    ]),
+    ("\U0001f6e1\ufe0f PROTECCIÓN", [
+        ("bloquear", "BLOQUEA CONTENIDO."),
+        ("desbloquear", "LO PERMITE OTRA VEZ."),
+        ("bloqueos", "ESTADO DE BLOQUEOS."),
+        ("antiflood", "CORTA EL FLOOD."),
+        ("prohibidas", "LISTA NEGRA."),
+    ]),
+    ("✅ VERIFICACIÓN Y ACCESO", [
+        ("verificacion", "CAPTCHA DE ACCESO."),
+        ("canal_obligatorio", "EXIGE UN CANAL."),
+    ]),
+    ("\U0001f3db\ufe0f FEDERACIONES", [
+        ("crear_federacion", "BANEOS COMPARTIDOS."),
+        ("fed_banear", "BANEA EN TODA LA FED."),
+        ("fed_info", "DATOS DE LA FED."),
+    ]),
+    ("⚙️ CONFIGURACIÓN", [
+        ("registros", "CANAL DE LOGS."),
+        ("modo_nocturno", "SILENCIO POR NOCHE."),
+        ("desactivar", "APAGA UN COMANDO."),
+        ("activar", "LO VUELVE A PERMITIR."),
+        ("idioma", "CAMBIA EL IDIOMA."),
+    ]),
+    ("\U0001f4ca EXTRAS", [
+        ("q", "MENSAJE A STICKER."),
+        ("kang", "GUARDA STICKERS."),
+        ("pack", "TU PACK DE STICKERS."),
+        ("traducir", "TRADUCE TEXTOS."),
+        ("stats", "ACTIVIDAD DEL GRUPO."),
+        ("pareja", "LA PAREJA DEL DÍA."),
+        ("conectar", "PANEL EN PRIVADO."),
+    ]),
+    ("\U0001f3b2 JUEGOS", [
+        ("verdad · /reto · /verdadoreto", "JUEGOS DE GRUPO."),
+        ("anuncio", "MENCIONA ACTIVOS."),
+    ]),
+    ("\U0001f4e8 AYUDA", [
+        ("reportar", "AVISA A LOS ADMINS."),
+        ("feedback", "COMENTARIOS AL EQUIPO."),
+        ("sugerir", "SUGERIR FUNCIONES."),
+        ("bug", "REPORTAR ERRORES."),
+    ]),
+]
 
 
 def build_quick_commands_text() -> str:
-    """Lista rápida con todos los comandos que ya funcionan de verdad."""
-    return (
-        "🛠️ <b>Comandos de administración</b>\n"
-        "<i>Un comando por línea para que nada se parta en móvil.</i>\n\n"
-        "🔨 <b>Moderación</b>\n"
-        "<code>/banear</code> <i>banea; sin duración es permanente</i>\n"
-        "<code>/desbanear</code> <i>le deja volver a entrar</i>\n"
-        "<code>/expulsar</code> <i>lo saca sin bloquearlo</i>\n"
-        "<code>/silenciar</code> <i>le quita el habla; sin duración es permanente</i>\n"
-        "<code>/quitar_silencio</code> <i>le deja escribir de nuevo</i>\n\n"
-        "⚠️ <b>Advertencias</b>\n"
-        "<code>/advertir</code> <i>suma una advertencia</i>\n"
-        "<code>/perdonar</code> <i>quita una advertencia</i>\n"
-        "<code>/advertencias</code> <i>consulta el contador</i>\n"
-        "<code>/limite_advertencias</code> <i>cambia el límite (por defecto 3)</i>\n\n"
-        "🗑️ <b>Limpieza</b>\n"
-        "<code>/limpiar</code> <i>borra los últimos mensajes</i>\n\n"
-        "📜 <b>Reglas y bienvenida</b>\n"
-        "<code>/reglas</code> <i>muestra las reglas</i>\n"
-        "<code>/poner_reglas</code> <i>guarda las reglas</i>\n"
-        "<code>/borrar_reglas</code> <i>elimina las reglas</i>\n"
-        "<code>/poner_bienvenida</code> <i>mensaje al entrar alguien</i>\n"
-        "<code>/borrar_bienvenida</code> <i>desactiva la bienvenida</i>\n"
-        "<code>/poner_despedida</code> <i>mensaje al salir alguien</i>\n"
-        "<code>/borrar_despedida</code> <i>desactiva la despedida</i>\n\n"
-        "📝 <b>Notas y filtros</b>\n"
-        "<code>/guardar</code> <i>guarda una nota</i>\n"
-        "<code>/nota</code> <i>muestra una nota</i>\n"
-        "<code>/filtro</code> <i>respuesta automática por palabra</i>\n"
-        "<code>/quitar_filtro</code> <i>elimina un filtro</i>\n"
-        "<code>/filtros</code> <i>lista los filtros</i>\n\n"
-        "🛡️ <b>Grupo</b>\n"
-        "<code>/administradores</code> <i>lista de admins</i>\n\n"
-        "🛡️ <b>Protección</b>\n"
-        "<code>/bloquear</code> <i>bloquea enlaces, stickers, reenvíos…</i>\n"
-        "<code>/desbloquear</code> <i>permite ese contenido de nuevo</i>\n"
-        "<code>/bloqueos</code> <i>estado de los bloqueos</i>\n"
-        "<code>/antiflood</code> <i>corta el flood de mensajes</i>\n"
-        "<code>/prohibidas</code> <i>lista negra de palabras</i>\n\n"
-        "✅ <b>Verificación y acceso</b>\n"
-        "<code>/verificacion</code> <i>captcha para nuevos miembros</i>\n"
-        "<code>/canal_obligatorio</code> <i>exigir un canal para escribir</i>\n\n"
-        "🏛️ <b>Federaciones</b>\n"
-        "<code>/crear_federacion</code> <i>baneos compartidos entre grupos</i>\n"
-        "<code>/fed_banear</code> <i>banea en todos los grupos de la fed</i>\n"
-        "<code>/fed_info</code> <i>datos de la federación</i>\n\n"
-        "⚙️ <b>Configuración</b>\n"
-        "<code>/registros</code> <i>canal de logs del grupo</i>\n"
-        "<code>/modo_nocturno</code> <i>silencio automático por la noche</i>\n"
-        "<code>/desactivar</code> <i>apaga un comando en el grupo</i>\n"
-        "<code>/activar</code> <i>lo vuelve a permitir</i>\n"
-        "<code>/idioma</code> <i>español, inglés o portugués</i>\n\n"
-        "📊 <b>Extras</b>\n"
-        "<code>/q</code> <i>convierte un mensaje en sticker cita</i>\n"
-        "<code>/kang</code> <i>guarda un sticker en tu pack</i>\n"
-        "<code>/pack</code> <i>enlace a tu pack de stickers</i>\n"
-        "<code>/traducir</code> <i>traduce textos al idioma que quieras</i>\n"
-        "<code>/stats</code> <i>actividad y top del grupo</i>\n\n"
-        "📨 <b>Equipo</b>\n"
-        "<code>/feedback</code> <i>comentarios para el equipo</i>\n"
-        "<code>/sugerir</code> <i>sugerir funciones nuevas</i>\n"
-        "<code>/bug</code> <i>reportar errores</i>\n\n"
-        "🎲 <b>Grupo</b>\n"
-        "<code>/pareja</code> <i>la pareja del día</i>\n"
-        "<code>/verdad</code> · <code>/reto</code> · <code>/verdadoreto</code> <i>juegos</i>\n"
-        "<code>/anuncio</code> <i>anuncio mencionando a los activos</i>\n"
-        "<code>/conectar</code> <i>panel remoto en privado</i>\n\n"
-        "👑 <b>Grupo</b>\n"
-        "<code>/promover</code> <i>da admin (responde a su mensaje)</i>\n"
-        "<code>/degradar</code> <i>quita el admin</i>\n"
-        "<code>/fijar</code> <i>fija el mensaje respondido</i>\n"
-        "<code>/desfijar</code> <i>quita el fijado</i>\n"
-        "<code>/info</code> <i>datos de un usuario</i>\n\n"
-        "🚨 <b>Ayuda</b>\n"
-        "<code>/reportar</code> <i>menciona a los administradores</i>\n\n"
-        "💡 <b>Truco:</b> responde al mensaje del usuario para aplicar la acción, "
-        "o escribe su <code>@usuario</code> o ID.\n"
-        "Las duraciones aceptan <code>30m</code>, <code>2h</code>, <code>1d</code>, <code>1w</code>."
+    """Lista rápida con todos los comandos, en el mismo recuadro a dos columnas."""
+    lines: List[str] = [
+        "\U0001f6e0\ufe0f » COMANDOS DISPONIBLES",
+        "PARA Administración :",
+        "",
+    ]
+    for titulo, comandos in _QUICK_SECTIONS:
+        lines.append(titulo)
+        for cmd, desc in comandos:
+            lines.extend(_row_two_col(f"> /{cmd}", desc, _QUICK_COL, _QUICK_DESC))
+        lines.append("")
+    lines.extend(
+        _wrap_mono(
+            "\U0001f4a1 TRUCO: RESPONDE AL MENSAJE DEL USUARIO "
+            "O ESCRIBE SU @USUARIO O ID.",
+            _MONO_MAX,
+        )
     )
+    return _pre_block(lines)
 
 # ==============================================================================
 # 11. MENÚ DE AYUDA (/inicio, /ayuda)
@@ -1437,111 +1535,10 @@ async def cmd_help(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         reply_markup=build_functions_keyboard(0),
     )
 
-# ---------------------- Imagen de módulo (estilo tabla) ----------------------
-_MODULE_IMG_CACHE: Dict[str, List[bytes]] = {}
-
-
-def module_has_image(name: str) -> bool:
-    mod = MODULES.get(name)
-    return bool(
-        mod
-        and mod.get("status") == "done"
-        and not mod.get("action")
-        and mod.get("commands")
-    )
-
-
-async def _module_images(name: str) -> List[bytes]:
-    if name not in _MODULE_IMG_CACHE:
-        from remi.help_image import render_module_images
-
-        _MODULE_IMG_CACHE[name] = await asyncio.to_thread(
-            render_module_images, name, MODULES[name]["commands"]
-        )
-    return _MODULE_IMG_CACHE[name]
-
-
-def _module_caption(name: str) -> str:
-    mod = MODULES[name]
-    text = f"{mod.get('emoji', '📦')} <b>{html.escape(name)}</b>\n\n{mod['desc']}"
-    if mod.get("examples"):
-        text += f"\n\n💡 <b>Ejemplo:</b> <code>{html.escape(mod['examples'])}</code>"
-    return text[:1000]
-
-
-async def context_bot_send_text(query, text: str, reply_markup=None) -> None:
-    msg = query.message
-    await query.get_bot().send_message(
-        chat_id=msg.chat_id,
-        text=text,
-        parse_mode=ParseMode.HTML,
-        reply_markup=reply_markup,
-        message_thread_id=getattr(msg, "message_thread_id", None),
-    )
-
-
-async def _show_module_image(query, page: int, name: str, img_page: int = 0) -> None:
-    """Muestra la tabla del módulo como imagen (con paginación si es larga)."""
-    from telegram import InputMediaPhoto
-
-    images = await _module_images(name)
-    img_page = max(0, min(img_page, len(images) - 1))
-    nav: List[InlineKeyboardButton] = []
-    if len(images) > 1:
-        nav = [
-            InlineKeyboardButton(
-                "◁", callback_data=f"mp:{page}:{name}:{(img_page - 1) % len(images)}"
-            ),
-            InlineKeyboardButton(f"{img_page + 1}/{len(images)}", callback_data="noop"),
-            InlineKeyboardButton(
-                "▷", callback_data=f"mp:{page}:{name}:{(img_page + 1) % len(images)}"
-            ),
-        ]
-    rows = [nav] if nav else []
-    rows.append([InlineKeyboardButton("⬅ Volver a funciones", callback_data=f"funcs:{page}")])
-    kb = InlineKeyboardMarkup(rows)
-    caption = _module_caption(name)
-
-    msg = query.message
-    if msg and msg.photo:
-        try:
-            await query.edit_message_media(
-                media=InputMediaPhoto(
-                    media=images[img_page], caption=caption, parse_mode=ParseMode.HTML
-                ),
-                reply_markup=kb,
-            )
-        except BadRequest as exc:
-            if "message is not modified" not in str(exc).lower():
-                raise
-        return
-    try:
-        await msg.delete()
-    except TelegramError:
-        pass
-    await query.get_bot().send_photo(
-        chat_id=msg.chat_id,
-        photo=images[img_page],
-        caption=caption,
-        parse_mode=ParseMode.HTML,
-        reply_markup=kb,
-        message_thread_id=getattr(msg, "message_thread_id", None),
-    )
-
-
 async def _update_menu_message(
     query, text: str, reply_markup: Optional[InlineKeyboardMarkup] = None
 ) -> None:
     msg = query.message
-    # Si el mensaje es la imagen de un módulo, no se puede convertir en texto:
-    # se borra y se manda el menú como mensaje nuevo.
-    if msg and msg.photo:
-        try:
-            await msg.delete()
-        except TelegramError:
-            pass
-        await context_bot_send_text(query, text, reply_markup)
-        return
     has_media = bool(msg and (msg.animation or msg.video or msg.document or msg.photo))
     try:
         if has_media:
@@ -1642,24 +1639,10 @@ async def on_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
                 build_functions_text(user.first_name if user else None, page=page),
                 reply_markup=build_functions_keyboard(page),
             )
-        elif data == "noop":
-            await query.answer()
-        elif data.startswith("mp:"):
-            _, page_str, rest = data.split(":", 2)
-            mod_name, _, ip = rest.rpartition(":")
-            await query.answer()
-            if module_has_image(mod_name):
-                await _show_module_image(query, int(page_str), mod_name, int(ip))
         elif data.startswith("mod:"):
             _, page_str, mod_name = data.split(":", 2)
             page = int(page_str)
             await query.answer()
-            if mod_name != "FAQ" and module_has_image(mod_name):
-                try:
-                    await _show_module_image(query, page, mod_name, 0)
-                    return
-                except Exception as exc:
-                    logger.warning("Imagen de módulo falló (%s): %s", mod_name, exc)
             if mod_name == "FAQ":
                 text = FAQ_TEXT
                 back_data = "start"
