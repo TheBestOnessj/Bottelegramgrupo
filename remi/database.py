@@ -1,0 +1,490 @@
+"""Capa de base de datos (Postgres / SQLite) con acceso serializado."""
+from __future__ import annotations
+
+import logging
+import sqlite3
+import threading
+from typing import Any, Dict, List, Optional, Tuple
+
+import psycopg
+from psycopg.rows import dict_row
+
+from remi.config import DATABASE_URL
+
+logger = logging.getLogger("remi")
+
+
+class Database:
+    """Conexiones persistentes + lock para uso seguro desde handlers async."""
+
+    def __init__(self, db_url: str = "", sqlite_path: str = "bot_local.db"):
+        self.db_url = db_url
+        self.sqlite_path = sqlite_path
+        self.use_pg = bool(db_url)
+        self._pg = None
+        self._sqlite = None
+        self._lock = threading.RLock()
+
+    def _pg_conn(self):
+        if self._pg is None or self._pg.closed:
+            self._pg = psycopg.connect(self.db_url, row_factory=dict_row)
+        return self._pg
+
+    def _sqlite_conn(self):
+        if self._sqlite is None:
+            self._sqlite = sqlite3.connect(
+                self.sqlite_path, check_same_thread=False
+            )
+            self._sqlite.row_factory = sqlite3.Row
+            try:
+                self._sqlite.execute("PRAGMA journal_mode=WAL")
+                self._sqlite.execute("PRAGMA busy_timeout=5000")
+            except Exception:  # noqa: BLE001
+                pass
+        return self._sqlite
+
+    def reset(self) -> None:
+        with self._lock:
+            for conn in (self._pg, self._sqlite):
+                if conn is not None:
+                    try:
+                        conn.close()
+                    except Exception:  # noqa: BLE001
+                        pass
+            self._pg = None
+            self._sqlite = None
+
+    def _adapt_sql(self, sql: str) -> str:
+        if self.use_pg:
+            return sql
+        return sql.replace("%s", "?")
+
+    def _with_retry(self, work):
+        for attempt in (1, 2):
+            try:
+                with self._lock:
+                    return work()
+            except Exception:
+                self.reset()
+                if attempt == 2:
+                    raise
+        return None
+
+    def execute(self, sql: str, params: Tuple[Any, ...] = ()) -> None:
+        query = self._adapt_sql(sql)
+
+        def work() -> None:
+            if self.use_pg:
+                conn = self._pg_conn()
+                with conn.cursor() as cur:
+                    cur.execute(query, params)
+                conn.commit()
+            else:
+                conn = self._sqlite_conn()
+                conn.execute(query, params)
+                conn.commit()
+
+        self._with_retry(work)
+
+    def fetchone(
+        self, sql: str, params: Tuple[Any, ...] = ()
+    ) -> Optional[Dict[str, Any]]:
+        query = self._adapt_sql(sql)
+
+        def work() -> Optional[Dict[str, Any]]:
+            if self.use_pg:
+                conn = self._pg_conn()
+                with conn.cursor() as cur:
+                    cur.execute(query, params)
+                    row = cur.fetchone()
+                    return dict(row) if row else None
+            conn = self._sqlite_conn()
+            cur = conn.execute(query, params)
+            row = cur.fetchone()
+            return dict(row) if row else None
+
+        return self._with_retry(work)
+
+    def fetchall(
+        self, sql: str, params: Tuple[Any, ...] = ()
+    ) -> List[Dict[str, Any]]:
+        query = self._adapt_sql(sql)
+
+        def work() -> List[Dict[str, Any]]:
+            if self.use_pg:
+                conn = self._pg_conn()
+                with conn.cursor() as cur:
+                    cur.execute(query, params)
+                    rows = cur.fetchall()
+                    return [dict(r) for r in rows]
+            conn = self._sqlite_conn()
+            cur = conn.execute(query, params)
+            rows = cur.fetchall()
+            return [dict(r) for r in rows]
+
+        return self._with_retry(work)
+
+    def increment_warn(self, chat_id: int, user_id: int) -> int:
+        """Incremento atómico del contador de advertencias."""
+
+        def work() -> int:
+            if self.use_pg:
+                conn = self._pg_conn()
+                with conn.cursor() as cur:
+                    cur.execute(
+                        """
+                        INSERT INTO warns (chat_id, user_id, count) VALUES (%s, %s, 1)
+                        ON CONFLICT (chat_id, user_id)
+                        DO UPDATE SET count = warns.count + 1
+                        RETURNING count
+                        """,
+                        (chat_id, user_id),
+                    )
+                    row = cur.fetchone()
+                conn.commit()
+                return int(row["count"] if isinstance(row, dict) else row[0])
+            conn = self._sqlite_conn()
+            conn.execute(
+                """
+                INSERT INTO warns (chat_id, user_id, count) VALUES (?, ?, 1)
+                ON CONFLICT (chat_id, user_id)
+                DO UPDATE SET count = count + 1
+                """,
+                (chat_id, user_id),
+            )
+            cur = conn.execute(
+                "SELECT count FROM warns WHERE chat_id = ? AND user_id = ?",
+                (chat_id, user_id),
+            )
+            row = cur.fetchone()
+            conn.commit()
+            return int(row["count"] if row else 1)
+
+        return int(self._with_retry(work) or 1)
+
+    def init_schema(self) -> None:
+        if self.use_pg:
+            statements = [
+                """
+                CREATE TABLE IF NOT EXISTS chat_settings (
+                    chat_id BIGINT PRIMARY KEY,
+                    lang TEXT DEFAULT 'es',
+                    rules TEXT DEFAULT '',
+                    welcome TEXT DEFAULT '',
+                    goodbye TEXT DEFAULT '',
+                    warn_limit INTEGER DEFAULT 3,
+                    chatbot_enabled BOOLEAN DEFAULT FALSE,
+                    nsfw_enabled BOOLEAN DEFAULT FALSE
+                )
+                """,
+                """
+                CREATE TABLE IF NOT EXISTS warns (
+                    chat_id BIGINT NOT NULL,
+                    user_id BIGINT NOT NULL,
+                    count INTEGER DEFAULT 0,
+                    PRIMARY KEY (chat_id, user_id)
+                )
+                """,
+                """
+                CREATE TABLE IF NOT EXISTS notes (
+                    chat_id BIGINT NOT NULL,
+                    name TEXT NOT NULL,
+                    content TEXT NOT NULL,
+                    PRIMARY KEY (chat_id, name)
+                )
+                """,
+                """
+                CREATE TABLE IF NOT EXISTS filters (
+                    chat_id BIGINT NOT NULL,
+                    keyword TEXT NOT NULL,
+                    reply TEXT NOT NULL,
+                    PRIMARY KEY (chat_id, keyword)
+                )
+                """,
+                """
+                CREATE TABLE IF NOT EXISTS disabled_commands (
+                    chat_id BIGINT NOT NULL,
+                    command TEXT NOT NULL,
+                    PRIMARY KEY (chat_id, command)
+                )
+                """,
+            ]
+        else:
+            statements = [
+                """
+                CREATE TABLE IF NOT EXISTS chat_settings (
+                    chat_id INTEGER PRIMARY KEY,
+                    lang TEXT DEFAULT 'es',
+                    rules TEXT DEFAULT '',
+                    welcome TEXT DEFAULT '',
+                    goodbye TEXT DEFAULT '',
+                    warn_limit INTEGER DEFAULT 3,
+                    chatbot_enabled INTEGER DEFAULT 0,
+                    nsfw_enabled INTEGER DEFAULT 0
+                )
+                """,
+                """
+                CREATE TABLE IF NOT EXISTS warns (
+                    chat_id INTEGER NOT NULL,
+                    user_id INTEGER NOT NULL,
+                    count INTEGER DEFAULT 0,
+                    PRIMARY KEY (chat_id, user_id)
+                )
+                """,
+                """
+                CREATE TABLE IF NOT EXISTS notes (
+                    chat_id INTEGER NOT NULL,
+                    name TEXT NOT NULL,
+                    content TEXT NOT NULL,
+                    PRIMARY KEY (chat_id, name)
+                )
+                """,
+                """
+                CREATE TABLE IF NOT EXISTS filters (
+                    chat_id INTEGER NOT NULL,
+                    keyword TEXT NOT NULL,
+                    reply TEXT NOT NULL,
+                    PRIMARY KEY (chat_id, keyword)
+                )
+                """,
+                """
+                CREATE TABLE IF NOT EXISTS disabled_commands (
+                    chat_id INTEGER NOT NULL,
+                    command TEXT NOT NULL,
+                    PRIMARY KEY (chat_id, command)
+                )
+                """,
+            ]
+
+        for stmt in statements:
+            self.execute(stmt)
+        # Migración ligera para bases creadas antes de que existiera la columna.
+        self.ensure_column("chat_settings", "goodbye TEXT DEFAULT ''")
+
+        # --- Antispam: bloqueos por chat, lista negra y ajustes de sanción ---
+        int_type = "BIGINT" if self.use_pg else "INTEGER"
+        self.execute(
+            f"""
+            CREATE TABLE IF NOT EXISTS locks (
+                chat_id {int_type} NOT NULL,
+                lock_type TEXT NOT NULL,
+                PRIMARY KEY (chat_id, lock_type)
+            )
+            """
+        )
+        self.execute(
+            f"""
+            CREATE TABLE IF NOT EXISTS blacklist (
+                chat_id {int_type} NOT NULL,
+                word TEXT NOT NULL,
+                PRIMARY KEY (chat_id, word)
+            )
+            """
+        )
+        for column in (
+            "flood_limit INTEGER DEFAULT 0",
+            "flood_window INTEGER DEFAULT 10",
+            "flood_action TEXT DEFAULT 'silenciar'",
+            "blacklist_action TEXT DEFAULT 'advertir'",
+            "lock_action TEXT DEFAULT 'borrar'",
+            # Verificación / canal obligatorio / registros / modo nocturno
+            "verif_enabled INTEGER DEFAULT 0",
+            "verif_timeout INTEGER DEFAULT 5",
+            "force_channel TEXT DEFAULT ''",
+            "log_channel TEXT DEFAULT ''",
+            "nightmode_start TEXT DEFAULT ''",
+            "nightmode_end TEXT DEFAULT ''",
+            "nightmode_utc_offset INTEGER DEFAULT 0",
+            "nightmode_active INTEGER DEFAULT 0",
+            "saved_permissions TEXT DEFAULT ''",
+        ):
+            self.ensure_column("chat_settings", column)
+
+        # Bases creadas por versiones antiguas del bot: columnas que puedan
+        # faltar (el título de los grupos se guarda para buscar por nombre).
+        self.ensure_column("chat_settings", "title TEXT DEFAULT ''")
+        self.ensure_column("command_stats", "command TEXT DEFAULT ''")
+        self.ensure_column("command_stats", f"chat_id {int_type} DEFAULT 0")
+        self.ensure_column("command_stats", "uses INTEGER DEFAULT 0")
+        self.ensure_column("stats", f"chat_id {int_type} DEFAULT 0")
+        self.ensure_column("stats", f"user_id {int_type} DEFAULT 0")
+        self.ensure_column("stats", "messages INTEGER DEFAULT 0")
+
+        # Verificaciones pendientes (captcha / canal obligatorio)
+        self.execute(
+            f"""
+            CREATE TABLE IF NOT EXISTS verifications (
+                chat_id {int_type} NOT NULL,
+                user_id {int_type} NOT NULL,
+                message_id {int_type} DEFAULT 0,
+                expires_at {int_type} DEFAULT 0,
+                kind TEXT DEFAULT 'captcha',
+                PRIMARY KEY (chat_id, user_id)
+            )
+            """
+        )
+        # Estadísticas de actividad por usuario
+        self.execute(
+            f"""
+            CREATE TABLE IF NOT EXISTS stats (
+                chat_id {int_type} NOT NULL,
+                user_id {int_type} NOT NULL,
+                messages INTEGER DEFAULT 0,
+                PRIMARY KEY (chat_id, user_id)
+            )
+            """
+        )
+        # Federaciones: baneos compartidos entre varios grupos
+        self.execute(
+            f"""
+            CREATE TABLE IF NOT EXISTS federations (
+                fed_id TEXT PRIMARY KEY,
+                name TEXT DEFAULT '',
+                owner_id {int_type} NOT NULL,
+                created_at {int_type} DEFAULT 0
+            )
+            """
+        )
+        self.execute(
+            f"""
+            CREATE TABLE IF NOT EXISTS fed_chats (
+                fed_id TEXT NOT NULL,
+                chat_id {int_type} NOT NULL,
+                PRIMARY KEY (fed_id, chat_id)
+            )
+            """
+        )
+        self.execute(
+            f"""
+            CREATE TABLE IF NOT EXISTS fed_bans (
+                fed_id TEXT NOT NULL,
+                user_id {int_type} NOT NULL,
+                reason TEXT DEFAULT '',
+                banned_by {int_type} DEFAULT 0,
+                banned_at {int_type} DEFAULT 0,
+                PRIMARY KEY (fed_id, user_id)
+            )
+            """
+        )
+        # Códigos de invitación de un solo uso (24 h) para unir grupos
+        self.execute(
+            f"""
+            CREATE TABLE IF NOT EXISTS fed_invites (
+                code TEXT PRIMARY KEY,
+                fed_id TEXT NOT NULL,
+                created_by {int_type} NOT NULL,
+                created_at {int_type} DEFAULT 0,
+                expires_at {int_type} DEFAULT 0,
+                used_at {int_type} DEFAULT 0
+            )
+            """
+        )
+        # Solicitudes de unión esperando la aprobación del dueño
+        self.execute(
+            f"""
+            CREATE TABLE IF NOT EXISTS fed_join_requests (
+                request_id TEXT PRIMARY KEY,
+                code TEXT DEFAULT '',
+                fed_id TEXT NOT NULL,
+                chat_id {int_type} NOT NULL,
+                chat_title TEXT DEFAULT '',
+                member_count INTEGER DEFAULT 0,
+                requested_by {int_type} DEFAULT 0,
+                requested_at {int_type} DEFAULT 0,
+                status TEXT DEFAULT 'pending'
+            )
+            """
+        )
+        self.execute(
+            f"""
+            CREATE TABLE IF NOT EXISTS command_stats (
+                command TEXT NOT NULL,
+                chat_id {int_type} NOT NULL,
+                uses INTEGER DEFAULT 0,
+                PRIMARY KEY (command, chat_id)
+            )
+            """
+        )
+        self.execute(
+            f"""
+            CREATE TABLE IF NOT EXISTS feedback (
+                chat_id {int_type} DEFAULT 0,
+                user_id {int_type} NOT NULL,
+                kind TEXT DEFAULT 'feedback',
+                text TEXT DEFAULT '',
+                created_at {int_type} DEFAULT 0
+            )
+            """
+        )
+        self.execute(
+            """
+            CREATE TABLE IF NOT EXISTS i18n_cache (
+                lang TEXT NOT NULL,
+                src_hash TEXT NOT NULL,
+                src TEXT DEFAULT '',
+                dst TEXT DEFAULT '',
+                PRIMARY KEY (lang, src_hash)
+            )
+            """
+        )
+        # Citas guardadas por grupo (búsqueda con /buscarcita) y sus votos.
+        self.execute(
+            f"""
+            CREATE TABLE IF NOT EXISTS quotes (
+                id TEXT PRIMARY KEY,
+                chat_id {int_type} NOT NULL,
+                user_id {int_type} DEFAULT 0,
+                name TEXT DEFAULT '',
+                username TEXT DEFAULT '',
+                text TEXT DEFAULT '',
+                created_at {int_type} DEFAULT 0,
+                react_laugh INTEGER DEFAULT 0,
+                react_cry INTEGER DEFAULT 0,
+                react_angry INTEGER DEFAULT 0
+            )
+            """
+        )
+        self.execute(
+            "CREATE INDEX IF NOT EXISTS idx_quotes_chat ON quotes (chat_id)"
+        )
+        # Un voto por usuario y cita (😂/😭/😡): cambiar de emoji mueve el voto.
+        self.execute(
+            f"""
+            CREATE TABLE IF NOT EXISTS quote_votes (
+                quote_id TEXT NOT NULL,
+                user_id {int_type} NOT NULL,
+                emoji INTEGER DEFAULT 0,
+                PRIMARY KEY (quote_id, user_id)
+            )
+            """
+        )
+        # Pack de citas del grupo: todas las citas quedan como stickers ahí.
+        self.execute(
+            f"""
+            CREATE TABLE IF NOT EXISTS quote_packs (
+                chat_id {int_type} PRIMARY KEY,
+                pack_name TEXT DEFAULT '',
+                title TEXT DEFAULT '',
+                owner_id {int_type} DEFAULT 0,
+                created_at {int_type} DEFAULT 0
+            )
+            """
+        )
+        self.ensure_column("fed_bans", f"banned_by {int_type} DEFAULT 0")
+        self.ensure_column("fed_bans", f"banned_at {int_type} DEFAULT 0")
+        # Migración para BDs creadas antes de las reacciones de citas:
+        # si la tabla quotes ya existía, faltan las columnas de votos.
+        self.ensure_column("quotes", "react_laugh INTEGER DEFAULT 0")
+        self.ensure_column("quotes", "react_cry INTEGER DEFAULT 0")
+        self.ensure_column("quotes", "react_angry INTEGER DEFAULT 0")
+
+    def ensure_column(self, table: str, column_def: str) -> None:
+        """Agrega una columna si no existe (compatible con Postgres y SQLite)."""
+        col_name = column_def.split()[0]
+        try:
+            self.execute(f"ALTER TABLE {table} ADD COLUMN {column_def}")
+        except Exception as exc:  # la columna ya existe
+            logger.debug("Migración %s.%s: %s", table, col_name, exc)
+
+
+db = Database(DATABASE_URL)
