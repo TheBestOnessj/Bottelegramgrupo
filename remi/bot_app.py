@@ -1133,120 +1133,141 @@ def count_modules() -> Tuple[int, int]:
     return done, len(MODULES) - done
 
 
+def _cmd_line(cmd: str) -> str:
+    """Línea «> /comando args»: comando en código (toqueable) y args en negrita."""
+    if " · " in cmd:  # varios comandos juntos: todo en código
+        return f"<code>> {html.escape(cmd)}</code>"
+    partes = cmd.split(None, 1)
+    linea = f"<code>> {html.escape(partes[0])}</code>"
+    if len(partes) > 1 and partes[1].strip():
+        linea += f" <b>{html.escape(partes[1].strip())}</b>"
+    return linea
+
+
 def build_module_text(name: str) -> str:
-    """Ficha de un módulo: qué hace, cómo se usa y ejemplos (solo si existe)."""
+    """Ficha de un módulo estilo Akami: comandos con descripción en MAYÚSCULAS."""
     mod = MODULES.get(name)
     if not mod:
-        return f"📦 <b>{html.escape(name)}</b>\n\nMódulo disponible en el bot."
+        return (
+            f"\U0001f4e6 <b>» COMANDOS DISPONIBLES</b>\n"
+            f"<b>PARA {html.escape(name)} :</b>\n\n"
+            "MÓDULO DISPONIBLE EN EL BOT."
+        )
     if mod.get("action") == "quick_commands":
         return build_quick_commands_text()
-    emoji = mod.get("emoji", "📦")
-    disponible = mod.get("status") == "done"
-    estado = "✅ Disponible" if disponible else "🔜 Próximamente"
-    lines = [f"{emoji} <b>{html.escape(name)}</b>", f"<i>{estado}</i>", "", mod["desc"]]
-    if disponible:
-        commands = mod.get("commands") or []
-        if commands:
-            lines.append("")
-            lines.append("📌 <b>Cómo funciona:</b>")
-            for cmd, ayuda in commands:
-                if cmd.startswith("/"):
-                    lines.append(f"• <code>{cmd}</code>")
-                    lines.append(f"   <i>{ayuda}</i>")
-                else:
-                    lines.append("")
-                    lines.append(f"<b>{html.escape(cmd)}</b>")
-                    lines.append(f"<i>{ayuda}</i>")
-        if mod.get("examples"):
-            lines += ["", "💡 <b>Ejemplo:</b>", f"<code>{mod['examples']}</code>"]
-    else:
+    emoji = mod.get("emoji", "\U0001f4e6")
+    lines = [
+        f"{emoji} <b>» COMANDOS DISPONIBLES</b>",
+        f"<b>PARA {html.escape(name)} :</b>",
+        "",
+    ]
+    if mod.get("status") != "done":
         lines += [
-            "",
-            "⏳ <i>Este módulo todavía no está en el bot.</i>",
-            "¡Llegará pronto! Mientras tanto puedes usar los módulos marcados con ✅.",
+            "\U0001f51c <b>PRÓXIMAMENTE</b>",
+            "ESTE MÓDULO TODAVÍA NO ESTÁ EN EL BOT; LLEGARÁ PRONTO.",
         ]
+        return "\n".join(lines)
+    for cmd, ayuda in mod.get("commands") or []:
+        if cmd.startswith("/"):
+            lines.append(_cmd_line(cmd))
+            if ayuda:
+                lines.append(html.escape(ayuda.strip().upper()))
+            lines.append("")
+        else:
+            # Bloque especial (listas de comandos por categorías).
+            lines.append(f"<b>{html.escape(cmd.upper())}</b>")
+            for ln in (ayuda or "").splitlines():
+                if ln.strip():
+                    lines.append(f"<code>{html.escape(ln.strip())}</code>")
+            lines.append("")
+    if mod.get("examples"):
+        lines.append("\U0001f4a1 <b>EJEMPLO:</b>")
+        for ln in mod["examples"].splitlines():
+            if ln.strip():
+                lines.append(f"<code>{html.escape(ln.strip())}</code>")
+    while lines and not lines[-1]:
+        lines.pop()
     return "\n".join(lines)
 
 
 def build_quick_commands_text() -> str:
     """Lista rápida con todos los comandos que ya funcionan de verdad."""
     return (
-        "🛠️ <b>Comandos de administración</b>\n"
-        "<i>Un comando por línea para que nada se parta en móvil.</i>\n\n"
-        "🔨 <b>Moderación</b>\n"
-        "<code>/banear</code> <i>banea; sin duración es permanente</i>\n"
-        "<code>/desbanear</code> <i>le deja volver a entrar</i>\n"
-        "<code>/expulsar</code> <i>lo saca sin bloquearlo</i>\n"
-        "<code>/silenciar</code> <i>le quita el habla; sin duración es permanente</i>\n"
-        "<code>/quitar_silencio</code> <i>le deja escribir de nuevo</i>\n\n"
-        "⚠️ <b>Advertencias</b>\n"
-        "<code>/advertir</code> <i>suma una advertencia</i>\n"
-        "<code>/perdonar</code> <i>quita una advertencia</i>\n"
-        "<code>/advertencias</code> <i>consulta el contador</i>\n"
-        "<code>/limite_advertencias</code> <i>cambia el límite (por defecto 3)</i>\n\n"
-        "🗑️ <b>Limpieza</b>\n"
-        "<code>/limpiar</code> <i>borra los últimos mensajes</i>\n\n"
-        "📜 <b>Reglas y bienvenida</b>\n"
-        "<code>/reglas</code> <i>muestra las reglas</i>\n"
-        "<code>/poner_reglas</code> <i>guarda las reglas</i>\n"
-        "<code>/borrar_reglas</code> <i>elimina las reglas</i>\n"
-        "<code>/poner_bienvenida</code> <i>mensaje al entrar alguien</i>\n"
-        "<code>/borrar_bienvenida</code> <i>desactiva la bienvenida</i>\n"
-        "<code>/poner_despedida</code> <i>mensaje al salir alguien</i>\n"
-        "<code>/borrar_despedida</code> <i>desactiva la despedida</i>\n\n"
-        "📝 <b>Notas y filtros</b>\n"
-        "<code>/guardar</code> <i>guarda una nota</i>\n"
-        "<code>/nota</code> <i>muestra una nota</i>\n"
-        "<code>/filtro</code> <i>respuesta automática por palabra</i>\n"
-        "<code>/quitar_filtro</code> <i>elimina un filtro</i>\n"
-        "<code>/filtros</code> <i>lista los filtros</i>\n\n"
-        "🛡️ <b>Grupo</b>\n"
-        "<code>/administradores</code> <i>lista de admins</i>\n\n"
-        "🛡️ <b>Protección</b>\n"
-        "<code>/bloquear</code> <i>bloquea enlaces, stickers, reenvíos…</i>\n"
-        "<code>/desbloquear</code> <i>permite ese contenido de nuevo</i>\n"
-        "<code>/bloqueos</code> <i>estado de los bloqueos</i>\n"
-        "<code>/antiflood</code> <i>corta el flood de mensajes</i>\n"
-        "<code>/prohibidas</code> <i>lista negra de palabras</i>\n\n"
-        "✅ <b>Verificación y acceso</b>\n"
-        "<code>/verificacion</code> <i>captcha para nuevos miembros</i>\n"
-        "<code>/canal_obligatorio</code> <i>exigir un canal para escribir</i>\n\n"
-        "🏛️ <b>Federaciones</b>\n"
-        "<code>/crear_federacion</code> <i>baneos compartidos entre grupos</i>\n"
-        "<code>/fed_banear</code> <i>banea en todos los grupos de la fed</i>\n"
-        "<code>/fed_info</code> <i>datos de la federación</i>\n\n"
-        "⚙️ <b>Configuración</b>\n"
-        "<code>/registros</code> <i>canal de logs del grupo</i>\n"
-        "<code>/modo_nocturno</code> <i>silencio automático por la noche</i>\n"
-        "<code>/desactivar</code> <i>apaga un comando en el grupo</i>\n"
-        "<code>/activar</code> <i>lo vuelve a permitir</i>\n"
-        "<code>/idioma</code> <i>español, inglés o portugués</i>\n\n"
-        "📊 <b>Extras</b>\n"
-        "<code>/q</code> <i>convierte un mensaje en sticker cita</i>\n"
-        "<code>/kang</code> <i>guarda un sticker en tu pack</i>\n"
-        "<code>/pack</code> <i>enlace a tu pack de stickers</i>\n"
-        "<code>/traducir</code> <i>traduce textos al idioma que quieras</i>\n"
-        "<code>/stats</code> <i>actividad y top del grupo</i>\n\n"
-        "📨 <b>Equipo</b>\n"
-        "<code>/feedback</code> <i>comentarios para el equipo</i>\n"
-        "<code>/sugerir</code> <i>sugerir funciones nuevas</i>\n"
-        "<code>/bug</code> <i>reportar errores</i>\n\n"
-        "🎲 <b>Grupo</b>\n"
-        "<code>/pareja</code> <i>la pareja del día</i>\n"
-        "<code>/verdad</code> · <code>/reto</code> · <code>/verdadoreto</code> <i>juegos</i>\n"
-        "<code>/anuncio</code> <i>anuncio mencionando a los activos</i>\n"
-        "<code>/conectar</code> <i>panel remoto en privado</i>\n\n"
-        "👑 <b>Grupo</b>\n"
-        "<code>/promover</code> <i>da admin (responde a su mensaje)</i>\n"
-        "<code>/degradar</code> <i>quita el admin</i>\n"
-        "<code>/fijar</code> <i>fija el mensaje respondido</i>\n"
-        "<code>/desfijar</code> <i>quita el fijado</i>\n"
-        "<code>/info</code> <i>datos de un usuario</i>\n\n"
-        "🚨 <b>Ayuda</b>\n"
-        "<code>/reportar</code> <i>menciona a los administradores</i>\n\n"
-        "💡 <b>Truco:</b> responde al mensaje del usuario para aplicar la acción, "
-        "o escribe su <code>@usuario</code> o ID.\n"
-        "Las duraciones aceptan <code>30m</code>, <code>2h</code>, <code>1d</code>, <code>1w</code>."
+        "\U0001f6e0\ufe0f <b>» COMANDOS DISPONIBLES</b>\n"
+        "<b>PARA Administración :</b>\n\n"
+        "\U0001f528 <b>MODERACIÓN</b>\n"
+        "<code>> /banear</code> <b>BANEA; SIN DURACIÓN ES PERMANENTE.</b>\n"
+        "<code>> /desbanear</code> <b>LE DEJA VOLVER A ENTRAR.</b>\n"
+        "<code>> /expulsar</code> <b>LO SACA SIN BLOQUEARLO.</b>\n"
+        "<code>> /silenciar</code> <b>LE QUITA EL HABLA.</b>\n"
+        "<code>> /quitar_silencio</code> <b>LE DEJA ESCRIBIR DE NUEVO.</b>\n\n"
+        "⚠️ <b>ADVERTENCIAS</b>\n"
+        "<code>> /advertir</code> <b>SUMA UNA ADVERTENCIA.</b>\n"
+        "<code>> /perdonar</code> <b>QUITA UNA ADVERTENCIA.</b>\n"
+        "<code>> /advertencias</code> <b>CONSULTA EL CONTADOR.</b>\n"
+        "<code>> /limite_advertencias</code> <b>CAMBIA EL LÍMITE (3 POR DEFECTO).</b>\n\n"
+        "\U0001f5d1\ufe0f <b>LIMPIEZA</b>\n"
+        "<code>> /limpiar</code> <b>BORRA LOS ÚLTIMOS MENSAJES.</b>\n\n"
+        "\U0001f4dc <b>REGLAS Y BIENVENIDA</b>\n"
+        "<code>> /reglas</code> <b>MUESTRA LAS REGLAS.</b>\n"
+        "<code>> /poner_reglas</code> <b>GUARDA LAS REGLAS.</b>\n"
+        "<code>> /borrar_reglas</code> <b>ELIMINA LAS REGLAS.</b>\n"
+        "<code>> /poner_bienvenida</code> <b>MENSAJE AL ENTRAR ALGUIEN.</b>\n"
+        "<code>> /borrar_bienvenida</code> <b>DESACTIVA LA BIENVENIDA.</b>\n"
+        "<code>> /poner_despedida</code> <b>MENSAJE AL SALIR ALGUIEN.</b>\n"
+        "<code>> /borrar_despedida</code> <b>DESACTIVA LA DESPEDIDA.</b>\n\n"
+        "\U0001f4dd <b>NOTAS Y FILTROS</b>\n"
+        "<code>> /guardar</code> <b>GUARDA UNA NOTA.</b>\n"
+        "<code>> /nota</code> <b>MUESTRA UNA NOTA.</b>\n"
+        "<code>> /filtro</code> <b>RESPUESTA AUTOMÁTICA POR PALABRA.</b>\n"
+        "<code>> /quitar_filtro</code> <b>ELIMINA UN FILTRO.</b>\n"
+        "<code>> /filtros</code> <b>LISTA LOS FILTROS.</b>\n\n"
+        "\U0001f6e1\ufe0f <b>GRUPO</b>\n"
+        "<code>> /administradores</code> <b>LISTA DE ADMINS.</b>\n"
+        "<code>> /promover</code> <b>DA ADMIN (RESPONDE A SU MENSAJE).</b>\n"
+        "<code>> /degradar</code> <b>QUITA EL ADMIN.</b>\n"
+        "<code>> /fijar</code> <b>FIJA EL MENSAJE RESPONDIDO.</b>\n"
+        "<code>> /desfijar</code> <b>QUITA EL FIJADO.</b>\n"
+        "<code>> /info</code> <b>DATOS DE UN USUARIO.</b>\n\n"
+        "\U0001f6e1\ufe0f <b>PROTECCIÓN</b>\n"
+        "<code>> /bloquear</code> <b>BLOQUEA ENLACES, STICKERS, REENVÍOS…</b>\n"
+        "<code>> /desbloquear</code> <b>PERMITE ESE CONTENIDO DE NUEVO.</b>\n"
+        "<code>> /bloqueos</code> <b>ESTADO DE LOS BLOQUEOS.</b>\n"
+        "<code>> /antiflood</code> <b>CORTA EL FLOOD DE MENSAJES.</b>\n"
+        "<code>> /prohibidas</code> <b>LISTA NEGRA DE PALABRAS.</b>\n\n"
+        "✅ <b>VERIFICACIÓN Y ACCESO</b>\n"
+        "<code>> /verificacion</code> <b>CAPTCHA PARA NUEVOS MIEMBROS.</b>\n"
+        "<code>> /canal_obligatorio</code> <b>EXIGIR UN CANAL PARA ESCRIBIR.</b>\n\n"
+        "\U0001f3db\ufe0f <b>FEDERACIONES</b>\n"
+        "<code>> /crear_federacion</code> <b>BANEOS COMPARTIDOS ENTRE GRUPOS.</b>\n"
+        "<code>> /fed_banear</code> <b>BANEA EN TODOS LOS GRUPOS DE LA FED.</b>\n"
+        "<code>> /fed_info</code> <b>DATOS DE LA FEDERACIÓN.</b>\n\n"
+        "⚙️ <b>CONFIGURACIÓN</b>\n"
+        "<code>> /registros</code> <b>CANAL DE LOGS DEL GRUPO.</b>\n"
+        "<code>> /modo_nocturno</code> <b>SILENCIO AUTOMÁTICO POR LA NOCHE.</b>\n"
+        "<code>> /desactivar</code> <b>APAGA UN COMANDO EN EL GRUPO.</b>\n"
+        "<code>> /activar</code> <b>LO VUELVE A PERMITIR.</b>\n"
+        "<code>> /idioma</code> <b>ESPAÑOL, INGLÉS O PORTUGUÉS.</b>\n\n"
+        "\U0001f4ca <b>EXTRAS</b>\n"
+        "<code>> /q</code> <b>CONVIERTE UN MENSAJE EN STICKER CITA.</b>\n"
+        "<code>> /kang</code> <b>GUARDA UN STICKER EN TU PACK.</b>\n"
+        "<code>> /pack</code> <b>ENLACE A TU PACK DE STICKERS.</b>\n"
+        "<code>> /traducir</code> <b>TRADUCE TEXTOS AL IDIOMA QUE QUIERAS.</b>\n"
+        "<code>> /stats</code> <b>ACTIVIDAD Y TOP DEL GRUPO.</b>\n"
+        "<code>> /pareja</code> <b>LA PAREJA DEL DÍA.</b>\n"
+        "<code>> /conectar</code> <b>PANEL REMOTO EN PRIVADO.</b>\n\n"
+        "\U0001f3b2 <b>JUEGOS</b>\n"
+        "<code>> /verdad</code> <code>/reto</code> <code>/verdadoreto</code> <b>JUEGOS DE GRUPO.</b>\n"
+        "<code>> /anuncio</code> <b>ANUNCIO MENCIONANDO A LOS ACTIVOS.</b>\n\n"
+        "\U0001f4e8 <b>AYUDA</b>\n"
+        "<code>> /reportar</code> <b>MENCIONA A LOS ADMINISTRADORES.</b>\n"
+        "<code>> /feedback</code> <b>COMENTARIOS PARA EL EQUIPO.</b>\n"
+        "<code>> /sugerir</code> <b>SUGERIR FUNCIONES NUEVAS.</b>\n"
+        "<code>> /bug</code> <b>REPORTAR ERRORES.</b>\n\n"
+        "\U0001f4a1 <b>TRUCO:</b> RESPONDE AL MENSAJE DEL USUARIO PARA APLICAR LA "
+        "ACCIÓN, O ESCRIBE SU @USUARIO O ID.\n"
+        "LAS DURACIONES ACEPTAN <code>30m</code>, <code>2h</code>, "
+        "<code>1d</code>, <code>1w</code>."
     )
 
 # ==============================================================================
