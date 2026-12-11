@@ -25,6 +25,11 @@ BAN_GIF_PATH = os.getenv(
     "BAN_GIF_PATH",
     os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "thanos_1.3x.gif"),
 )
+# GIF de celebración al aceptar un matrimonio (por defecto: boda.gif junto a bot.py).
+WEDDING_GIF_PATH = os.getenv(
+    "WEDDING_GIF_PATH",
+    os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "boda.gif"),
+)
 SUPPORT_URL = os.getenv("SUPPORT_URL", "https://t.me/soportebotremi")
 # Canal de anuncios del bot: aparece el botón "📢 Anuncios" en el /start.
 ANNOUNCE_URL = os.getenv("ANNOUNCE_URL", "https://t.me/anuncioaremibot").strip()

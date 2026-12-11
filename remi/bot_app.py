@@ -54,6 +54,7 @@ from remi.config import (
     SUDO_USERS,
     SUPPORT_URL,
     TOKEN,
+    WEDDING_GIF_PATH,
     USE_POSTGRES,
     WELCOME_GIF_PATH,
     WELCOME_VIDEO_PATH,
@@ -690,11 +691,14 @@ MODULES: Dict[str, Dict[str, Any]] = {
     "Parejas": {
         "emoji": "👫",
         "status": "done",
-        "desc": "La pareja del día: dos miembros activos al azar con su porcentaje de compatibilidad. Sale una vez al día y todos ven la misma.",
+        "desc": "La pareja del día: dos miembros activos al azar con su compatibilidad. Y matrimonios reales (globales): propón boda, la otra persona acepta con botones, sale GIF de celebración, y puedes ver la relación o divorciarte.",
         "commands": [
             ("/pareja", "Publica la pareja del día del grupo."),
+            ("/casar @usuario", "Propone matrimonio (o responde a su mensaje). Aceptan con botones."),
+            ("/relacion", "Tarjeta de la pareja: fecha de boda, días juntos e historial."),
+            ("/divorciar", "Se acabó el amor (con confirmación). Admins pueden forzarlo."),
         ],
-        "examples": "/pareja",
+        "examples": "/casar @usuario\n/relacion\n/divorciar",
     },
     "Desactivar": {
         "emoji": "🚫",
@@ -1315,6 +1319,9 @@ _QUICK_SECTIONS: List[Tuple[str, List[Tuple[str, str]]]] = [
         ("traducir", "TRADUCE TEXTOS."),
         ("ranking", "CLASIFICACIÓN DEL GRUPO."),
         ("pareja", "LA PAREJA DEL DÍA."),
+        ("casar", "PROPÓN MATRIMONIO."),
+        ("relacion", "LA TARJETA DE LA PAREJA."),
+        ("divorciar", "FIN DEL AMOR."),
         ("conectar", "PANEL EN PRIVADO."),
     ]),
     ("\U0001f3b2 JUEGOS", [
@@ -1787,6 +1794,9 @@ async def on_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
             return
         if data.startswith("nm:"):
             await _handle_nightmode_callback(query, data, context)
+            return
+        if data.startswith("mar:"):
+            await _handle_marriage_callback(query, data, context)
             return
 
         # Menú de ayuda (/inicio y /ayuda).
@@ -3238,6 +3248,17 @@ async def cmd_info(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         " ".join(x for x in (user.first_name, user.last_name) if x) or str(user.id)
     )
     username = f"@{user.username}" if getattr(user, "username", None) else ""
+    # Pareja (matrimonio global), estilo tarjeta de info.
+    row_m = _mar_get(user.id)
+    if row_m:
+        pareja_label = await _user_label(context.bot, _mar_partner(row_m, user.id))
+        dias_m = _mar_days(row_m.get("married_at"))
+        val_pareja = (
+            f"💍 {pareja_label} · <b>{dias_m}</b> "
+            f"{'día' if dias_m == 1 else 'días'}"
+        )
+    else:
+        val_pareja = "NINGUNA 💔"
     filas: List[Tuple[str, str]] = [
         ("ID", f"<code>{user.id}</code> 📋"),
         ("NOMBRE", f"<b>{nombre}</b>"),
@@ -3246,6 +3267,7 @@ async def cmd_info(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
             f"<code>{html.escape(username)}</code> 📋" if username else "—",
         ),
         ("LINK", f'<a href="tg://user?id={user.id}">AQUÍ</a>'),
+        ("PAREJA", val_pareja),
     ]
     if chat and chat.type != ChatType.PRIVATE:
         estado = "—"
@@ -9277,6 +9299,416 @@ async def cmd_ship(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     )
 
 
+# ------------------------------ Matrimonios --------------------------------
+# Parejas globales (da igual el grupo): propuesta con botones, boda con GIF
+# de celebración, tarjeta de relación y divorcio.
+
+PROPOSAL_TTL = 24 * 3600  # la propuesta de matrimonio caduca a las 24 h
+PROPOSAL_COOLDOWN = 5 * 60  # sin spamear propuestas
+_last_proposal: Dict[int, float] = {}
+
+
+def _mar_pair(a: int, b: int) -> Tuple[int, int]:
+    return (min(a, b), max(a, b))
+
+
+def _mar_get(user_id: int) -> Optional[Dict[str, Any]]:
+    """Matrimonio del usuario (global), si está casado/a."""
+    return db.fetchone(
+        "SELECT * FROM marriages WHERE user_a = %s OR user_b = %s",
+        (user_id, user_id),
+    )
+
+
+def _mar_partner(row: Dict[str, Any], user_id: int) -> int:
+    return int(row["user_b"] if int(row["user_a"]) == user_id else row["user_a"])
+
+
+def _mar_counters(user_id: int) -> Tuple[int, int]:
+    row = db.fetchone(
+        "SELECT marriages, divorces FROM marriage_counters WHERE user_id = %s",
+        (user_id,),
+    )
+    return (int(row["marriages"]), int(row["divorces"])) if row else (0, 0)
+
+
+def _mar_bump(user_id: int, campo: str) -> None:
+    if campo not in ("marriages", "divorces"):
+        return
+    db.execute(
+        f"INSERT INTO marriage_counters (user_id, {campo}) VALUES (%s, 1) "
+        f"ON CONFLICT (user_id) DO UPDATE SET {campo} = {campo} + 1",
+        (user_id,),
+    )
+
+
+def _mar_proposal(proposer: int, target: int) -> Optional[Dict[str, Any]]:
+    return db.fetchone(
+        "SELECT * FROM marriage_proposals WHERE proposer = %s AND target = %s",
+        (proposer, target),
+    )
+
+
+def _mar_clean_proposals() -> None:
+    """Borra propuestas con más de 24 h."""
+    db.execute(
+        "DELETE FROM marriage_proposals WHERE created_at < %s",
+        (int(time.time()) - PROPOSAL_TTL,),
+    )
+
+
+def _mar_row(label: str, valor: str) -> str:
+    return f"│ » <b>{label}</b>{' ' * max(1, 13 - len(label))}{valor}"
+
+
+def _mar_days(married_at: int) -> int:
+    return max(1, (int(time.time()) - int(married_at or 0)) // 86400 + 1)
+
+
+def _mar_marriage_create(a: int, b: int) -> None:
+    x, y = _mar_pair(a, b)
+    db.execute(
+        "INSERT INTO marriages (user_a, user_b, married_at) VALUES (%s, %s, %s) "
+        "ON CONFLICT (user_a, user_b) DO NOTHING",
+        (x, y, int(time.time())),
+    )
+    _mar_bump(x, "marriages")
+    _mar_bump(y, "marriages")
+    db.execute(
+        "DELETE FROM marriage_proposals WHERE "
+        "(proposer = %s AND target = %s) OR (proposer = %s AND target = %s)",
+        (a, b, b, a),
+    )
+
+
+def _mar_divorce(a: int, b: int) -> None:
+    x, y = _mar_pair(a, b)
+    db.execute("DELETE FROM marriages WHERE user_a = %s AND user_b = %s", (x, y))
+    _mar_bump(x, "divorces")
+    _mar_bump(y, "divorces")
+
+
+async def _mar_wedding_gif(msg) -> None:
+    """GIF de celebración (anime) al aceptar el matrimonio."""
+    gif_path = (
+        WEDDING_GIF_PATH if WEDDING_GIF_PATH and os.path.exists(WEDDING_GIF_PATH) else ""
+    )
+    caption = "💍💖 <b>¡Felicidades a los novios!</b> 💖💍"
+    if gif_path:
+        for cap, parse in ((caption, ParseMode.HTML), (caption, None)):
+            try:
+                with open(gif_path, "rb") as gif_file:
+                    await msg.reply_animation(
+                        animation=gif_file, caption=cap, parse_mode=parse
+                    )
+                return
+            except BadRequest:
+                continue
+            except (TelegramError, OSError) as exc:
+                logger.warning("No pude enviar el GIF de boda %s: %s", gif_path, exc)
+                break
+    await reply_html(msg, caption)
+
+
+async def _mar_target(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """(id, nombre) de la otra persona: respuesta, @usuario o ID."""
+    msg = update.effective_message
+    args = context.args or []
+    if msg and msg.reply_to_message and msg.reply_to_message.from_user:
+        u = msg.reply_to_message.from_user
+        return u.id, (u.first_name or u.username or str(u.id))
+    if args:
+        ref = args[0]
+        try:
+            u = await context.bot.get_chat(
+                int(ref) if ref.lstrip("-").isdigit() else ref.lstrip("@")
+            )
+            return u.id, (u.first_name or u.username or str(u.id))
+        except (TelegramError, ValueError):
+            return None, ""
+    return None, ""
+
+
+async def cmd_casar(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """/casar — propone matrimonio; la otra persona acepta con botones."""
+    msg = update.effective_message
+    chat = update.effective_chat
+    user = update.effective_user
+    if not msg or not chat or chat.type == ChatType.PRIVATE or not user:
+        return
+    _mar_clean_proposals()
+    target_id, target_name = await _mar_target(update, context)
+    if target_id is None:
+        await reply_html(
+            msg,
+            "💍 Usa <code>/casar</code> respondiendo al mensaje de alguien o "
+            "<code>/casar @usuario</code>.",
+        )
+        return
+    if target_id == user.id:
+        await msg.reply_text("🙃 El amor propio está bien, pero cásate con alguien más.")
+        return
+    if target_id == context.bot.id:
+        await msg.reply_text("🤖 Yo ya estoy casada con mi trabajo 💍📊")
+        return
+    mia = _mar_get(user.id)
+    if mia:
+        otro = await _user_label(context.bot, _mar_partner(mia, user.id))
+        await reply_html(
+            msg,
+            f"💍 Ya estás casado/a con {otro}. Usa <code>/divorciar</code> si es en serio 😅",
+        )
+        return
+    suya = _mar_get(target_id)
+    if suya:
+        otro = await _user_label(context.bot, _mar_partner(suya, target_id))
+        await reply_html(
+            msg, f"💔 {html.escape(target_name)} ya está casado/a con {otro}."
+        )
+        return
+    # Si la otra persona ya te había propuesto, ¡es boda directa!
+    if _mar_proposal(target_id, user.id):
+        _mar_marriage_create(user.id, target_id)
+        a = await _user_label(context.bot, user.id)
+        b = await _user_label(context.bot, target_id)
+        await reply_html(
+            msg,
+            f"💍 ¡{html.escape(target_name)} ya te había propuesto matrimonio! 💖\n\n"
+            f"{a} 💍 {b}\n<b>¡Casados!</b>",
+        )
+        await _mar_wedding_gif(msg)
+        await log_event(chat.id, f"💍 Matrimonio: {user.id} y {target_id}.")
+        return
+    if (
+        time.time() - _last_proposal.get(user.id, 0) < PROPOSAL_COOLDOWN
+        and not await is_user_admin(update, context)
+    ):
+        await msg.reply_text("⏳ Espera un momento antes de proponer matrimonio otra vez.")
+        return
+    _last_proposal[user.id] = time.time()
+    ahora = int(time.time())
+    db.execute(
+        "INSERT INTO marriage_proposals (proposer, target, created_at) "
+        "VALUES (%s, %s, %s) ON CONFLICT (proposer, target) DO UPDATE SET created_at = %s",
+        (user.id, target_id, ahora, ahora),
+    )
+    a = await _user_label(context.bot, user.id)
+    kb = InlineKeyboardMarkup(
+        [
+            [
+                InlineKeyboardButton(
+                    "💍 Aceptar", callback_data=f"mar:ok:{user.id}:{target_id}"
+                ),
+                InlineKeyboardButton(
+                    "💔 Rechazar", callback_data=f"mar:no:{user.id}:{target_id}"
+                ),
+            ]
+        ]
+    )
+    await _nm_reply(
+        msg,
+        f"💘 <b>Propuesta de matrimonio</b> 💘\n\n"
+        f"{a} quiere casarse con <b>{html.escape(target_name)}</b>.\n\n"
+        f"{html.escape(target_name)}, ¿aceptas?\n"
+        f"<i>La propuesta caduca en 24 h · Solo {html.escape(target_name)} puede responder.</i>",
+        kb,
+    )
+    await log_event(chat.id, f"💍 Propuesta de matrimonio: {user.id} → {target_id}.")
+
+
+async def cmd_divorciar(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """/divorciar — separación con confirmación (admins: forzar a otros)."""
+    msg = update.effective_message
+    chat = update.effective_chat
+    user = update.effective_user
+    if not msg or not chat or chat.type == ChatType.PRIVATE or not user:
+        return
+    if context.args:
+        # /divorciar @usuario → forzar (solo administradores).
+        target_id, target_name = await _mar_target(update, context)
+        row = _mar_get(target_id) if target_id is not None else None
+        if not row:
+            await reply_html(
+                msg, f"💔 {html.escape(target_name or 'Ese usuario')} no está casado/a."
+            )
+            return
+        if not await is_user_admin(update, context) and user.id not in SUDO_USERS:
+            await msg.reply_text("⛔ Solo los administradores pueden forzar un divorcio.")
+            return
+        pareja = _mar_partner(row, target_id)
+        _mar_divorce(target_id, pareja)
+        a = await _user_label(context.bot, target_id)
+        b = await _user_label(context.bot, pareja)
+        await reply_html(
+            msg,
+            f"💔 <b>Divorcio</b> entre {a} y {b} (forzado por un administrador).",
+        )
+        await log_event(chat.id, f"💔 Divorcio forzado: {target_id} y {pareja}.")
+        return
+    row = _mar_get(user.id)
+    if not row:
+        await reply_html(
+            msg,
+            "💔 No estás casado/a. Primero alguien tiene que decir que sí… "
+            "usa <code>/casar</code>.",
+        )
+        return
+    pareja = _mar_partner(row, user.id)
+    b = await _user_label(context.bot, pareja)
+    kb = InlineKeyboardMarkup(
+        [
+            [
+                InlineKeyboardButton(
+                    "💔 Sí, divorciarme", callback_data=f"mar:div:{user.id}:{pareja}"
+                ),
+                InlineKeyboardButton(
+                    "😌 Cancelar", callback_data=f"mar:divno:{user.id}:{pareja}"
+                ),
+            ]
+        ]
+    )
+    await _nm_reply(
+        msg,
+        f"💔 <b>¿Divorciarte de {b}?</b>\n"
+        f"<i>Se guardará el recuento de divorcios 😬</i>",
+        kb,
+    )
+
+
+async def cmd_relacion(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """/relacion — la tarjeta de la pareja (boda, días juntos, historial)."""
+    msg = update.effective_message
+    chat = update.effective_chat
+    user = update.effective_user
+    if not msg or not chat or chat.type == ChatType.PRIVATE or not user:
+        return
+    target_id, target_name = await _mar_target(update, context)
+    if target_id is None:
+        target_id = user.id
+    row = _mar_get(target_id)
+    etiqueta = await _user_label(context.bot, target_id)
+    if not row:
+        await reply_html(msg, f"💔 <b>Soltero/a:</b> {etiqueta} aún no se ha casado.")
+        return
+    pareja = _mar_partner(row, target_id)
+    b = await _user_label(context.bot, pareja)
+    dias = _mar_days(row.get("married_at"))
+    try:
+        fecha = datetime.fromtimestamp(int(row.get("married_at") or 0)).strftime("%d/%m/%Y")
+    except (ValueError, OSError):
+        fecha = "—"
+    bodas, divorcios = _mar_counters(target_id)
+    texto = "\n".join(
+        [
+            "✨🌿🕊️ ⋆ 🕊️🌿✨",
+            "💍 <b>PAREJA</b> 💍",
+            "┌──────────────────────────────",
+            _mar_row("PAREJA", f"{etiqueta} 💍 {b}"),
+            _mar_row("BODA", fecha),
+            _mar_row("JUNTOS", f"<b>{dias}</b> {'día' if dias == 1 else 'días'} 💞"),
+            _mar_row("HISTORIAL", f"💍 {bodas} boda(s) · 💔 {divorcios} divorcio(s)"),
+            "└──────────────────────────────",
+            "✨🌿🕊️ ⋆ 🕊️🌿✨",
+        ]
+    )
+    await reply_html(msg, texto)
+
+
+async def _handle_marriage_callback(query, data: str, context) -> None:
+    """Botones de matrimonio: aceptar/rechazar propuesta y confirmar divorcio."""
+    msg = query.message
+    user = query.from_user
+    if not msg or not user:
+        await query.answer()
+        return
+    partes = data.split(":")
+    if len(partes) != 4:
+        await query.answer()
+        return
+    _, accion, a_str, b_str = partes
+    if not (a_str.lstrip("-").isdigit() and b_str.lstrip("-").isdigit()):
+        await query.answer()
+        return
+    proposer, target = int(a_str), int(b_str)
+
+    if accion in ("ok", "no"):
+        if user.id != target:
+            await query.answer(
+                "⛔ Solo la persona propuesta puede responder.", show_alert=True
+            )
+            return
+        _mar_clean_proposals()
+        if not _mar_proposal(proposer, target):
+            await query.answer("⏳ Esa propuesta ya no está disponible.", show_alert=True)
+            return
+        if accion == "no":
+            db.execute(
+                "DELETE FROM marriage_proposals WHERE proposer = %s AND target = %s",
+                (proposer, target),
+            )
+            a = await _user_label(context.bot, proposer)
+            await query.answer("💔 Propuesta rechazada")
+            await _nm_edit(
+                query,
+                f"💔 <b>Propuesta rechazada</b> 💔\n\n{a}, no fue sí… "
+                "pero hay más peces en el mar 🐟",
+            )
+            return
+        # Aceptar: se vuelve a comprobar la monogamia al momento de aceptar.
+        if _mar_get(proposer) or _mar_get(target):
+            db.execute(
+                "DELETE FROM marriage_proposals WHERE proposer = %s AND target = %s",
+                (proposer, target),
+            )
+            await query.answer(
+                "💍 Alguno de los dos ya está casado/a.", show_alert=True
+            )
+            await _nm_edit(
+                query, "💔 No se pudo casar: alguno de los dos ya estaba casado/a."
+            )
+            return
+        _mar_marriage_create(proposer, target)
+        a = await _user_label(context.bot, proposer)
+        b = await _user_label(context.bot, target)
+        await query.answer("💍 ¡Felicidades!")
+        await _nm_edit(
+            query,
+            f"💍 <b>¡Casados!</b> 💍\n\n{a} 💍 {b}\n"
+            "<i>Que vivan felices y coman perdices 🕊️</i>",
+        )
+        await _mar_wedding_gif(msg)
+        return
+
+    if accion == "div":
+        if user.id not in (proposer, target):
+            await query.answer("⛔ Esto no va contigo.", show_alert=True)
+            return
+        row = _mar_get(proposer)
+        if not row or _mar_partner(row, proposer) != target:
+            await query.answer("⏳ Ya no están casados.", show_alert=True)
+            return
+        _mar_divorce(proposer, target)
+        a = await _user_label(context.bot, proposer)
+        b = await _user_label(context.bot, target)
+        await query.answer("💔 Hecho")
+        await _nm_edit(
+            query,
+            f"💔 <b>Divorcio</b> 💔\n\n{a} 💔 {b}\n"
+            "<i>Papeles firmados. Suerte a los dos ✍️</i>",
+        )
+        return
+
+    if accion == "divno":
+        if user.id != proposer:
+            await query.answer()
+            return
+        await query.answer("😌")
+        await _nm_edit(query, "😌 Boda salvada. Para hoy, nada de papeles.")
+        return
+
+    await query.answer()
+
+
 # -------------------------------- Limpiar BD --------------------------------
 
 CLEAN_DB_TABLES: Dict[str, str] = {
@@ -9717,6 +10149,15 @@ async def main() -> None:
 
     # Parejas, limpiar BD, mencionar todos y verdad o reto
     application.add_handler(CommandHandler(["pareja", "ship"], cmd_ship))
+    application.add_handler(
+        CommandHandler(["casar", "marry", "matrimonio"], cmd_casar)
+    )
+    application.add_handler(
+        CommandHandler(["divorciar", "divorce", "divorcio"], cmd_divorciar)
+    )
+    application.add_handler(
+        CommandHandler(["relacion", "casados", "marryinfo"], cmd_relacion)
+    )
     application.add_handler(CommandHandler(["limpiar_bd", "cleandb"], cmd_clean_db))
     application.add_handler(
         CommandHandler(

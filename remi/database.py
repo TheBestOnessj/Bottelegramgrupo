@@ -509,6 +509,36 @@ class Database:
         )
         self.ensure_column("fed_bans", f"banned_by {int_type} DEFAULT 0")
         self.ensure_column("fed_bans", f"banned_at {int_type} DEFAULT 0")
+        # Matrimonios (globales: da igual el grupo). Propuestas, bodas y contadores.
+        self.execute(
+            f"""
+            CREATE TABLE IF NOT EXISTS marriages (
+                user_a {int_type} NOT NULL,
+                user_b {int_type} NOT NULL,
+                married_at {int_type} DEFAULT 0,
+                PRIMARY KEY (user_a, user_b)
+            )
+            """
+        )
+        self.execute(
+            f"""
+            CREATE TABLE IF NOT EXISTS marriage_proposals (
+                proposer {int_type} NOT NULL,
+                target {int_type} NOT NULL,
+                created_at {int_type} DEFAULT 0,
+                PRIMARY KEY (proposer, target)
+            )
+            """
+        )
+        self.execute(
+            f"""
+            CREATE TABLE IF NOT EXISTS marriage_counters (
+                user_id {int_type} PRIMARY KEY,
+                marriages INTEGER DEFAULT 0,
+                divorces INTEGER DEFAULT 0
+            )
+            """
+        )
         # Migración para BDs creadas antes de las reacciones de citas:
         # si la tabla quotes ya existía, faltan las columnas de votos.
         self.ensure_column("quotes", "react_laugh INTEGER DEFAULT 0")
