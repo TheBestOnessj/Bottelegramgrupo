@@ -305,6 +305,17 @@ class Database:
         ):
             self.ensure_column("chat_settings", column)
 
+        # Modo nocturno guiado: 'enabled' separa tener horario de tenerlo
+        # activado, y 'block_set' marca que ya se definió qué bloquear
+        # (aunque sea «nada»).
+        if self.ensure_column("chat_settings", "nightmode_enabled INTEGER DEFAULT 0"):
+            # Migración: los grupos que ya tenían horario seguían funcionando.
+            self.execute(
+                "UPDATE chat_settings SET nightmode_enabled = 1 "
+                "WHERE nightmode_start != '' AND nightmode_end != ''"
+            )
+        self.ensure_column("chat_settings", "nightmode_block_set INTEGER DEFAULT 0")
+
         # Bases creadas por versiones antiguas del bot: columnas que puedan
         # faltar (el título de los grupos se guarda para buscar por nombre).
         self.ensure_column("chat_settings", "title TEXT DEFAULT ''")
@@ -504,13 +515,18 @@ class Database:
         self.ensure_column("quotes", "react_cry INTEGER DEFAULT 0")
         self.ensure_column("quotes", "react_angry INTEGER DEFAULT 0")
 
-    def ensure_column(self, table: str, column_def: str) -> None:
-        """Agrega una columna si no existe (compatible con Postgres y SQLite)."""
+    def ensure_column(self, table: str, column_def: str) -> bool:
+        """Agrega una columna si no existe (compatible con Postgres y SQLite).
+
+        Devuelve True si la columna tuvo que crearse (migración nueva).
+        """
         col_name = column_def.split()[0]
         try:
             self.execute(f"ALTER TABLE {table} ADD COLUMN {column_def}")
+            return True
         except Exception as exc:  # la columna ya existe
             logger.debug("Migración %s.%s: %s", table, col_name, exc)
+            return False
 
 
 db = Database(DATABASE_URL)

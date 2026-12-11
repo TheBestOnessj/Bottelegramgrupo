@@ -922,16 +922,17 @@ MODULES: Dict[str, Dict[str, Any]] = {
     "Modo Nocturno": {
         "emoji": "🌙",
         "status": "done",
-        "desc": "Gestiona el grupo automáticamente por horarios, con la zona horaria de tu país. Dos modos: full (cierra el grupo salvo admins) o selectivo (eliges qué no se puede enviar). Con /free dejas hablar a alguien y le quitas las sanciones.",
+        "desc": "Gestiona el grupo automáticamente por horarios, con la zona horaria de tu país. Dos modos: full (cierra el grupo salvo admins) o parcial (eliges qué no se puede enviar, con botones). La primera vez te guía paso a paso. Con /free dejas hablar a alguien y le quitas las sanciones.",
         "commands": [
-            ("/modo_nocturno [inicio] [fin]", "Define el horario, p. ej. 23:00 07:00."),
-            ("/modo_nocturno zona [país]", "Pone tu zona horaria por país (Colombia, España, México…)."),
-            ("/modo_nocturno modo full|selectivo", "Full cierra todo; selectivo deja elegir qué bloquear."),
-            ("/modo_nocturno bloquear [tipos]", "En selectivo: qué no enviar (texto, videos, audios…)."),
-            ("/modo_nocturno off", "Desactiva el modo nocturno y reabre el grupo."),
+            ("/modo_nocturno on", "Activa el modo nocturno; la 1.ª vez te guía paso a paso."),
+            ("/modo_nocturno [inicio] [fin] [full|parcial]", "Horario y modo de una vez, p. ej. 23:00 07:00 parcial."),
+            ("/modo_nocturno zona [país]", "Pone tu zona horaria y confirma con la hora actual."),
+            ("/modo_nocturno modo full|parcial", "Full cierra todo; parcial eliges qué bloquear."),
+            ("/modo_nocturno bloquear", "Botones para elegir qué no enviar (texto, videos, audios…)."),
+            ("/modo_nocturno off", "Desactiva el modo nocturno sin borrar la configuración."),
             ("/free [usuario]", "Deja hablar a ese usuario (incluso de noche) y le quita advertencias."),
         ],
-        "examples": "/modo_nocturno 23:00 07:00\n/modo_nocturno zona Colombia\n/modo_nocturno modo selectivo\n/free",
+        "examples": "/modo_nocturno on\n/modo_nocturno zona Colombia\n/modo_nocturno 23:00 07:00 parcial\n/free",
     },
     "Notas": {
         "emoji": "📝",
@@ -1783,6 +1784,9 @@ async def on_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
             return
         if data.startswith("v:"):
             await handle_verify_callback(query, data, context)
+            return
+        if data.startswith("nm:"):
+            await _handle_nightmode_callback(query, data, context)
             return
 
         # Menú de ayuda (/inicio y /ayuda).
@@ -3865,50 +3869,519 @@ async def _set_group_muted(chat_id: int, muted: bool, saved: Optional[str] = Non
         logger.warning("Modo nocturno (%s) en %s: %s", muted, chat_id, exc)
 
 
-@admin_only
-async def cmd_nightmode(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    """/modo_nocturno — horario, modo (full/selectivo), bloqueo y zona horaria."""
-    msg = update.effective_message
-    chat = update.effective_chat
-    if not msg or not chat or chat.type == ChatType.PRIVATE:
-        return
-    settings = ensure_chat(chat.id)
-    args = context.args or []
+# --- Asistente guiado del modo nocturno (botones) ---------------------------
+#
+# Flujo pensado para grupos nuevos:
+#   1) /modo_nocturno on          → pide el país (zona horaria) con botones.
+#   2) /modo_nocturno zona X      → confirma la zona y muestra la hora actual.
+#   3) modo parcial               → explica /modo_nocturno bloquear y muestra
+#                                   los botones con todo lo que se puede bloquear.
+#   4) /modo_nocturno 23:00 07:00 [full|parcial] → activa todo de una vez.
+# Lo que se elige en «bloquear» queda guardado para el grupo.
+
+# Selección temporal de «bloquear» mientras el admin toca los botones.
+_NM_PENDING: Dict[int, List[str]] = {}
+
+# Países ofrecidos como atajo en la configuración inicial.
+_NM_PAISES_BOTONES: Tuple[str, ...] = (
+    "colombia", "mexico", "argentina", "espana", "peru", "chile",
+)
+_NM_PAISES_LABELS = {
+    "colombia": "Colombia", "mexico": "México", "argentina": "Argentina",
+    "espana": "España", "peru": "Perú", "chile": "Chile",
+}
+
+
+def _nm_ahora(tz_name: str = "") -> datetime:
+    """Fecha/hora actual en la zona del grupo (UTC si no hay zona)."""
+    if tz_name:
+        try:
+            from zoneinfo import ZoneInfo
+            return datetime.now(ZoneInfo(tz_name))
+        except Exception:  # noqa: BLE001
+            pass
+    return datetime.now(timezone.utc)
+
+
+def _nm_selection(chat_id: int) -> List[str]:
+    """Tipos marcados para bloquear: la selección en curso o la guardada."""
+    sel = _NM_PENDING.get(chat_id)
+    if sel is None:
+        cfg = ensure_chat(chat_id)
+        sel = [
+            t.strip()
+            for t in (cfg.get("nightmode_block") or "").split(",")
+            if t.strip()
+        ]
+        _NM_PENDING[chat_id] = sel
+    return sel
+
+
+def _nm_block_labels(block) -> str:
+    return ", ".join(_NIGHT_TYPES[t][0] for t in (block or []) if t in _NIGHT_TYPES) or "nada"
+
+
+def _nm_block_ready(cfg: Dict[str, Any]) -> bool:
+    """¿Ya se definió qué bloquear (aunque sea «nada»)?"""
+    return bool(int(cfg.get("nightmode_block_set") or 0)) or bool(
+        (cfg.get("nightmode_block") or "").strip()
+    )
+
+
+def _nm_block_keyboard(chat_id: int) -> InlineKeyboardMarkup:
+    """Botones con todos los tipos que se pueden bloquear (con ✅/⬜)."""
+    sel = _nm_selection(chat_id)
+    rows: List[List[InlineKeyboardButton]] = []
+    row: List[InlineKeyboardButton] = []
+    for key, (label, _flag) in _NIGHT_TYPES.items():
+        mark = "✅" if key in sel else "⬜"
+        row.append(
+            InlineKeyboardButton(f"{mark} {label}", callback_data=f"nm:bl:{key}")
+        )
+        if len(row) == 2:
+            rows.append(row)
+            row = []
+    if row:
+        rows.append(row)
+    rows.append(
+        [
+            InlineKeyboardButton("✅ Bloquear todo", callback_data="nm:bl:all"),
+            InlineKeyboardButton("⬜ No bloquear nada", callback_data="nm:bl:none"),
+        ]
+    )
+    rows.append(
+        [
+            InlineKeyboardButton("💾 Guardar", callback_data="nm:bl:save"),
+            InlineKeyboardButton("✖ Cancelar", callback_data="nm:bl:cancel"),
+        ]
+    )
+    return InlineKeyboardMarkup(rows)
+
+
+def _nm_country_keyboard() -> InlineKeyboardMarkup:
+    """Atajos de países más comunes (para el paso de zona horaria)."""
+    rows: List[List[InlineKeyboardButton]] = []
+    row: List[InlineKeyboardButton] = []
+    for key in _NM_PAISES_BOTONES:
+        row.append(
+            InlineKeyboardButton(
+                f"🌍 {_NM_PAISES_LABELS.get(key, key.capitalize())}",
+                callback_data=f"nm:pais:{key}",
+            )
+        )
+        if len(row) == 2:
+            rows.append(row)
+            row = []
+    if row:
+        rows.append(row)
+    return InlineKeyboardMarkup(rows)
+
+
+def _nm_mode_keyboard() -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup(
+        [
+            [InlineKeyboardButton("🔒 Modo full (cerrar el grupo)", callback_data="nm:mode:full")],
+            [InlineKeyboardButton("🎛 Modo parcial (elegir qué se prohíbe)", callback_data="nm:mode:parcial")],
+        ]
+    )
+
+
+def _nm_reconfig_keyboard() -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup(
+        [
+            [
+                InlineKeyboardButton("🔄 Reconfigurar", callback_data="nm:reconf:1"),
+                InlineKeyboardButton("➡️ Seguir así", callback_data="nm:reconf:0"),
+            ]
+        ]
+    )
+
+
+def _nm_ask_timezone_text() -> str:
+    return (
+        "🌙 <b>Activa el modo nocturno</b>\n"
+        "Primero debes definir el <b>país</b> para saber la zona horaria y "
+        "qué hora es en tu grupo.\n\n"
+        "Escribe: <code>/modo_nocturno zona [país]</code>\n"
+        "Ejemplo: <code>/modo_nocturno zona Colombia</code>\n\n"
+        "O toca tu país aquí abajo 👇"
+    )
+
+
+def _nm_ask_block_text(extra: str = "") -> str:
+    if extra:
+        return extra
+    return (
+        "🛡 <b>Modo parcial: primero define qué se prohíbe</b>\n"
+        "En el modo parcial hay que elegir qué <b>no</b> se podrá enviar de noche.\n\n"
+        "El comando es <code>/modo_nocturno bloquear</code> — con los botones de "
+        "abajo eliges todo lo que se quiere bloquear y pulsas <b>💾 Guardar</b> "
+        "(también sirve escribirlo: <code>/modo_nocturno bloquear videos audios</code>).\n"
+        "Lo que elijas queda guardado para este grupo."
+    )
+
+
+def _nm_zona_confirm_text(tz: str, pais: str = "") -> str:
+    etiqueta = html.escape(tz) + (f" · {html.escape(pais)}" if pais else "")
+    return (
+        f"🌍 Zona horaria configurada: <b>{etiqueta}</b>\n"
+        f"🕐 Hora actual en tu grupo: <b>{_nm_ahora(tz).strftime('%H:%M')}</b>\n"
+        "¿Es correcta? Si no coincide con la de tu país, cambia la zona con "
+        "<code>/modo_nocturno zona [país]</code>.\n\n"
+        "Siguiente paso: elige el modo 👇 (o escribe el comando completo "
+        "<code>/modo_nocturno 23:00 07:00 full</code> / "
+        "<code>/modo_nocturno 23:00 07:00 parcial</code>)"
+    )
+
+
+def _nm_status_text(settings: Dict[str, Any]) -> str:
     inicio = (settings.get("nightmode_start") or "").strip()
     fin = (settings.get("nightmode_end") or "").strip()
     zona = (settings.get("nightmode_tz") or "").strip()
     modo = (settings.get("nightmode_mode") or "full").strip()
-    bloque = [t.strip() for t in (settings.get("nightmode_block") or "").split(",") if t.strip()]
+    bloque = [
+        t.strip()
+        for t in (settings.get("nightmode_block") or "").split(",")
+        if t.strip()
+    ]
+    est = f"<b>{inicio}</b> → <b>{fin}</b>" if inicio and fin else "<i>sin horario</i>"
+    z = f" · 🌍 <code>{html.escape(zona)}</code>" if zona else ""
+    if modo == "selectivo":
+        m = "🎛 <b>Parcial</b> — bloquea: " + _nm_block_labels(bloque)
+    else:
+        m = "🔒 <b>Full</b> — nadie escribe salvo admins"
+    if inicio and fin and int(settings.get("nightmode_enabled") or 0):
+        estado = "✅ activado"
+    else:
+        estado = "⏸ desactivado"
+    return (
+        f"🌙 Modo nocturno ({estado}): {est}{z}\n• {m}\n\n"
+        "<code>/modo_nocturno on</code> <i>activar (te guía la 1.ª vez)</i>\n"
+        "<code>/modo_nocturno 23:00 07:00 full|parcial</code> <i>horario y modo de una vez</i>\n"
+        "<code>/modo_nocturno zona Colombia</code> <i>tu país/zona horaria</i>\n"
+        "<code>/modo_nocturno modo full|parcial</code> <i>tipo de modo noche</i>\n"
+        "<code>/modo_nocturno bloquear</code> <i>elegir qué se prohíbe (parcial)</i>\n"
+        "<code>/modo_nocturno off</code> <i>desactivar sin borrar la config</i>"
+    )
 
-    if not args:
-        est = f"<b>{inicio}</b> → <b>{fin}</b>" if inicio and fin else "<i>desactivado</i>"
-        z = f" · 🌍 <code>{html.escape(zona)}</code>" if zona else ""
-        if modo == "selectivo":
-            m = "🎛 <b>Selectivo</b> — bloquea: " + (
-                ", ".join(_NIGHT_TYPES.get(t, (t, ""))[0] for t in bloque) or "nada"
-            )
-        else:
-            m = "🔒 <b>Full</b> — nadie escribe salvo admins"
-        await reply_html(
-            msg,
-            f"🌙 Modo nocturno: {est}{z}\n• {m}\n\n"
-            "<code>/modo_nocturno 23:00 07:00</code> <i>poner horario</i>\n"
-            "<code>/modo_nocturno zona Colombia</code> <i>tu país/zona horaria</i>\n"
-            "<code>/modo_nocturno modo full|selectivo</code> <i>tipo de modo noche</i>\n"
-            "<code>/modo_nocturno bloquear videos audios</code> <i>qué bloquear (selectivo)</i>\n"
-            "<code>/modo_nocturno off</code>",
+
+def _nm_activated_text(settings: Dict[str, Any]) -> str:
+    inicio = (settings.get("nightmode_start") or "").strip()
+    fin = (settings.get("nightmode_end") or "").strip()
+    zona = (settings.get("nightmode_tz") or "").strip()
+    modo = (settings.get("nightmode_mode") or "full").strip()
+    bloque = [
+        t.strip()
+        for t in (settings.get("nightmode_block") or "").split(",")
+        if t.strip()
+    ]
+    ztxt = f" (hora de <code>{html.escape(zona)}</code>)" if zona else ""
+    if modo == "selectivo":
+        linea = f"De noche no se podrá enviar: <b>{_nm_block_labels(bloque)}</b>."
+    else:
+        linea = "De noche solo los administradores podrán escribir."
+    return (
+        f"🌙 Modo nocturno <b>{'PARCIAL' if modo == 'selectivo' else 'FULL'}</b> "
+        f"activado: <b>{inicio}</b> → <b>{fin}</b>{ztxt}\n"
+        f"{linea}\n"
+        f"🕐 Hora actual: <b>{_nm_ahora(zona).strftime('%H:%M')}</b>."
+    )
+
+
+def _nm_reconfig_question() -> str:
+    return "¿Quieres volver a configurar qué se prohíbe?"
+
+
+def _nm_on_message(cfg: Dict[str, Any]) -> Tuple[str, Optional[InlineKeyboardMarkup]]:
+    """Mensaje de «activado»; en modo parcial añade el botón de reconfigurar."""
+    texto = _nm_activated_text(cfg)
+    if (cfg.get("nightmode_mode") or "full") == "selectivo":
+        return texto + "\n\n" + _nm_reconfig_question(), _nm_reconfig_keyboard()
+    return texto, None
+
+
+def _nm_after_mode_text(
+    cfg: Dict[str, Any]
+) -> Tuple[str, Optional[InlineKeyboardMarkup]]:
+    """Tras elegir modo parcial (con bloqueo ya definido): resumen + reconfigurar."""
+    inicio = (cfg.get("nightmode_start") or "").strip()
+    fin = (cfg.get("nightmode_end") or "").strip()
+    bloque = [
+        t.strip()
+        for t in (cfg.get("nightmode_block") or "").split(",")
+        if t.strip()
+    ]
+    if inicio and fin and int(cfg.get("nightmode_enabled") or 0):
+        base = _nm_activated_text(cfg)
+    else:
+        base = (
+            f"🎛 Modo parcial listo: bloquea <b>{_nm_block_labels(bloque)}</b>.\n"
+            "Ahora define el horario para activarlo:\n"
+            "<code>/modo_nocturno 23:00 07:00 parcial</code>"
+        )
+    return base + "\n\n" + _nm_reconfig_question(), _nm_reconfig_keyboard()
+
+
+def _nm_after_block_saved(
+    chat_id: int, sel: List[str]
+) -> Tuple[str, Optional[InlineKeyboardMarkup]]:
+    """Tras guardar el bloqueo: activa si ya hay horario, o pide el horario."""
+    cfg = ensure_chat(chat_id)
+    inicio = (cfg.get("nightmode_start") or "").strip()
+    fin = (cfg.get("nightmode_end") or "").strip()
+    modo = (cfg.get("nightmode_mode") or "full").strip()
+    if inicio and fin and modo == "selectivo":
+        set_chat_setting(chat_id, nightmode_enabled=1, nightmode_active=0)
+        cfg = ensure_chat(chat_id)
+        return _nm_activated_text(cfg), None
+    return (
+        f"✅ Guardado: de noche no se podrá enviar: <b>{_nm_block_labels(sel)}</b>.\n\n"
+        "Ahora define el horario para activarlo:\n"
+        "<code>/modo_nocturno 23:00 07:00 parcial</code>",
+        None,
+    )
+
+
+async def _nm_reply(msg, text: str, kb: Optional[InlineKeyboardMarkup] = None) -> None:
+    """Como reply_html pero acepta botones."""
+    try:
+        await msg.reply_text(text, parse_mode=ParseMode.HTML, reply_markup=kb)
+    except BadRequest:
+        await msg.reply_text(text, reply_markup=kb)
+
+
+async def _nm_edit(
+    query, text: str, kb: Optional[InlineKeyboardMarkup] = None
+) -> None:
+    """Edita el mensaje de un botón (HTML; plano si el HTML falla)."""
+    try:
+        await query.edit_message_text(text, parse_mode=ParseMode.HTML, reply_markup=kb)
+    except BadRequest as exc:
+        if "not modified" in str(exc).lower():
+            return
+        try:
+            await query.edit_message_text(text, reply_markup=kb)
+        except TelegramError:
+            pass
+    except TelegramError:
+        pass
+
+
+async def _handle_nightmode_callback(query, data: str, context) -> None:
+    """Botones del modo nocturno: país, qué bloquear, modo y reconfigurar."""
+    msg = query.message
+    chat = msg.chat if msg else None
+    user = query.from_user
+    if not msg or not chat or not user:
+        await query.answer()
+        return
+    if chat.type == ChatType.PRIVATE:
+        await query.answer(
+            "⛔ El modo nocturno se configura dentro del grupo.", show_alert=True
+        )
+        return
+    if not await is_admin_member(chat, user.id):
+        await query.answer(
+            "⛔ Solo los administradores pueden configurar el modo nocturno.",
+            show_alert=True,
         )
         return
 
-    sub = args[0].lower()
-    if sub in ("off", "desactivar", "quitar"):
-        set_chat_setting(chat.id, nightmode_start="", nightmode_end="", nightmode_active=0)
-        await _set_group_muted(chat.id, False, settings.get("saved_permissions") or "")
-        await msg.reply_text("🌙 Modo nocturno desactivado. El grupo queda abierto.")
+    partes = data.split(":", 2)
+    accion = partes[1] if len(partes) > 1 else ""
+    extra = partes[2] if len(partes) > 2 else ""
+
+    # 1) País → zona horaria (paso inicial del asistente).
+    if accion == "pais":
+        clave = _norm_zona(extra)
+        tz = _ZONA_PAISES.get(clave) or _resolver_zona(extra)
+        if not tz:
+            await query.answer(
+                "🌍 No conozco ese país; escribe /modo_nocturno zona [país].",
+                show_alert=True,
+            )
+            return
+        set_chat_setting(chat.id, nightmode_tz=tz)
+        await query.answer(f"🌍 Zona: {tz}")
+        await _nm_edit(
+            query,
+            _nm_zona_confirm_text(tz, _NM_PAISES_LABELS.get(clave, "")),
+            _nm_mode_keyboard(),
+        )
+        await log_event(chat.id, f"🌙 Zona horaria: {tz}.")
+        return
+
+    # 2) Selección de qué bloquear (modo parcial).
+    if accion == "bl":
+        if extra == "open":
+            await query.answer()
+            await _nm_edit(query, _nm_ask_block_text(), _nm_block_keyboard(chat.id))
+            return
+        if extra == "cancel":
+            _NM_PENDING.pop(chat.id, None)
+            await query.answer("Cancelado")
+            await _nm_edit(
+                query,
+                "✖ Configuración de bloqueo cancelada: no se cambió nada.\n"
+                "Puedes repetirla con <code>/modo_nocturno bloquear</code>.",
+            )
+            return
+        if extra == "save":
+            sel = _NM_PENDING.pop(chat.id, None)
+            if sel is None:
+                sel = [
+                    t.strip()
+                    for t in (ensure_chat(chat.id).get("nightmode_block") or "").split(",")
+                    if t.strip()
+                ]
+            set_chat_setting(chat.id, nightmode_block=",".join(sel), nightmode_block_set=1)
+            await query.answer("✅ Guardado")
+            texto, kb = _nm_after_block_saved(chat.id, sel)
+            await _nm_edit(query, texto, kb)
+            await log_event(
+                chat.id, f"🌙 Bloqueo de noche: {_nm_block_labels(sel)}."
+            )
+            return
+        if extra == "all":
+            _nm_selection(chat.id)[:] = list(_NIGHT_TYPES.keys())
+        elif extra == "none":
+            _nm_selection(chat.id).clear()
+        elif extra in _NIGHT_TYPES:
+            sel = _nm_selection(chat.id)
+            if extra in sel:
+                sel.remove(extra)
+            else:
+                sel.append(extra)
+        else:
+            await query.answer()
+            return
+        await query.answer()
+        try:
+            await query.edit_message_reply_markup(
+                reply_markup=_nm_block_keyboard(chat.id)
+            )
+        except TelegramError:
+            pass
+        return
+
+    # 3) Modo full / parcial.
+    if accion == "mode":
+        if extra in ("parcial", "selectivo", "selectiva"):
+            nuevo = "selectivo"
+        elif extra in ("full", "completo"):
+            nuevo = "full"
+        else:
+            await query.answer()
+            return
+        set_chat_setting(chat.id, nightmode_mode=nuevo)
+        cfg = ensure_chat(chat.id)
+        await query.answer(f"🎛 Modo: {'parcial' if nuevo == 'selectivo' else 'full'}")
+        if nuevo == "selectivo":
+            if not _nm_block_ready(cfg):
+                await _nm_edit(query, _nm_ask_block_text(), _nm_block_keyboard(chat.id))
+                return
+            texto, kb = _nm_after_mode_text(cfg)
+            await _nm_edit(query, texto, kb)
+            return
+        inicio = (cfg.get("nightmode_start") or "").strip()
+        fin = (cfg.get("nightmode_end") or "").strip()
+        if inicio and fin:
+            set_chat_setting(chat.id, nightmode_enabled=1, nightmode_active=0)
+            cfg = ensure_chat(chat.id)
+            await _nm_edit(query, _nm_activated_text(cfg))
+        else:
+            await _nm_edit(
+                query,
+                "🔒 Modo full listo. Ahora define el horario:\n"
+                "<code>/modo_nocturno 23:00 07:00 full</code>",
+            )
+        return
+
+    # 4) «¿Reconfigurar qué se prohíbe?» tras activar el modo parcial.
+    if accion == "reconf":
+        if extra == "1":
+            await query.answer()
+            await _nm_edit(
+                query,
+                _nm_ask_block_text(
+                    "🔄 <b>Reconfigura qué se prohíbe de noche</b>\n"
+                    "Elige con los botones y pulsa <b>💾 Guardar</b>."
+                ),
+                _nm_block_keyboard(chat.id),
+            )
+            return
+        await query.answer("👌")
+        bloque = [
+            t.strip()
+            for t in (ensure_chat(chat.id).get("nightmode_block") or "").split(",")
+            if t.strip()
+        ]
+        await _nm_edit(
+            query,
+            f"👌 Perfecto: el modo parcial quedó con: <b>{_nm_block_labels(bloque)}</b>.\n"
+            "Puedes cambiarlo cuando quieras con <code>/modo_nocturno bloquear</code>.",
+        )
+        return
+
+    await query.answer()
+
+
+@admin_only
+async def cmd_nightmode(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """/modo_nocturno — asistente: zona, modo (full/parcial), bloqueo, horario y on/off."""
+    msg = update.effective_message
+    chat = update.effective_chat
+    if not msg or not chat or chat.type == ChatType.PRIVATE:
+        return
+    args = context.args or []
+    cfg = ensure_chat(chat.id)
+
+    if not args or _norm_zona(args[0]) in ("estado", "status", "info"):
+        await reply_html(msg, _nm_status_text(cfg))
+        return
+
+    sub = _norm_zona(args[0])
+
+    # on / off — activar o desactivar sin borrar la configuración.
+    if sub in ("off", "desactivar", "quitar", "apagar"):
+        set_chat_setting(chat.id, nightmode_enabled=0, nightmode_active=0)
+        await _set_group_muted(chat.id, False, cfg.get("saved_permissions") or "")
+        await reply_html(
+            msg,
+            "🌙 Modo nocturno <b>desactivado</b>. El grupo queda abierto.\n"
+            "Tu configuración (zona, horario y bloqueos) se mantiene; "
+            "reactívalo con <code>/modo_nocturno on</code>.",
+        )
         await log_event(chat.id, "🌙 Modo nocturno desactivado.")
         return
 
-    if sub in ("zona", "tz", "timezone", "horario"):
+    if sub in ("on", "activar", "encender", "prender"):
+        if not (cfg.get("nightmode_tz") or "").strip():
+            await _nm_reply(msg, _nm_ask_timezone_text(), _nm_country_keyboard())
+            return
+        modo = (cfg.get("nightmode_mode") or "full").strip()
+        inicio = (cfg.get("nightmode_start") or "").strip()
+        fin = (cfg.get("nightmode_end") or "").strip()
+        if modo == "selectivo" and not _nm_block_ready(cfg):
+            await _nm_reply(msg, _nm_ask_block_text(), _nm_block_keyboard(chat.id))
+            return
+        if not (inicio and fin):
+            await reply_html(
+                msg,
+                "✅ Zona y modo listos. Solo falta el horario:\n"
+                "<code>/modo_nocturno 23:00 07:00 full</code> <i>o</i> "
+                "<code>/modo_nocturno 23:00 07:00 parcial</code>",
+            )
+            return
+        set_chat_setting(chat.id, nightmode_enabled=1, nightmode_active=0)
+        cfg = ensure_chat(chat.id)
+        texto, kb = _nm_on_message(cfg)
+        await _nm_reply(msg, texto, kb)
+        await log_event(chat.id, "🌙 Modo nocturno activado.")
+        return
+
+    # Zona horaria: confirma con la hora actual para poder verificarla.
+    if sub in ("zona", "tz", "timezone"):
         tz = _resolver_zona(" ".join(args[1:]))
         if not tz:
             await reply_html(
@@ -3919,74 +4392,139 @@ async def cmd_nightmode(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
             )
             return
         set_chat_setting(chat.id, nightmode_tz=tz)
-        await reply_html(
-            msg,
-            f"🌍 Zona horaria del grupo: <b>{html.escape(tz)}</b>. "
-            "Los horarios del modo nocturno se interpretan en esa zona.",
-        )
+        await _nm_reply(msg, _nm_zona_confirm_text(tz), _nm_mode_keyboard())
         await log_event(chat.id, f"🌙 Zona horaria: {tz}.")
         return
 
+    # Modo full / parcial (selectivo).
     if sub in ("modo", "mode", "tipo"):
-        tipo = (args[1].lower() if len(args) > 1 else "")
+        tipo = _norm_zona(args[1]) if len(args) > 1 else ""
         if tipo not in ("full", "completo", "selectivo", "selectiva", "parcial"):
             await reply_html(
                 msg,
                 "🎛 Elige el modo: <code>full</code> (cerrar el grupo salvo admins) "
-                "o <code>selectivo</code> (elegir qué no se puede enviar).",
+                "o <code>parcial</code> (elegir qué no se puede enviar).",
             )
             return
         nuevo = "selectivo" if tipo in ("selectivo", "selectiva", "parcial") else "full"
         set_chat_setting(chat.id, nightmode_mode=nuevo)
-        await reply_html(msg, f"🎛 Modo nocturno: <b>{nuevo}</b>.")
+        cfg = ensure_chat(chat.id)
+        if nuevo == "selectivo":
+            if not _nm_block_ready(cfg):
+                await _nm_reply(msg, _nm_ask_block_text(), _nm_block_keyboard(chat.id))
+                return
+            texto, kb = _nm_after_mode_text(cfg)
+            await _nm_reply(msg, texto, kb)
+            return
+        inicio = (cfg.get("nightmode_start") or "").strip()
+        fin = (cfg.get("nightmode_end") or "").strip()
+        if inicio and fin:
+            set_chat_setting(chat.id, nightmode_enabled=1, nightmode_active=0)
+            cfg = ensure_chat(chat.id)
+            await reply_html(msg, _nm_activated_text(cfg))
+        else:
+            await reply_html(
+                msg,
+                "🔒 Modo full listo. Ahora define el horario:\n"
+                "<code>/modo_nocturno 23:00 07:00 full</code>",
+            )
         return
 
+    # Qué bloquear de noche (modo parcial): con botones o con texto.
     if sub in ("bloquear", "block", "bloqueo"):
         rest = [_norm_zona(a) for a in args[1:]]
-        if not rest or rest[0] in ("nada", "ninguno", "off"):
-            set_chat_setting(chat.id, nightmode_block="")
-            await reply_html(msg, "🎛 Selectivo: no se bloquea ningún tipo (todo permitido de noche).")
+        if not rest:
+            await _nm_reply(msg, _nm_ask_block_text(), _nm_block_keyboard(chat.id))
+            return
+        if rest[0] in ("nada", "ninguno", "off"):
+            _NM_PENDING.pop(chat.id, None)
+            set_chat_setting(chat.id, nightmode_block="", nightmode_block_set=1)
+            await reply_html(
+                msg,
+                "🎛 Parcial: no se bloquea ningún tipo (todo permitido de noche).",
+            )
             return
         validos = [t for t in rest if t in _NIGHT_TYPES]
         if not validos:
             lista = ", ".join(f"<code>{t}</code>" for t in _NIGHT_TYPES)
             await reply_html(msg, f"Tipos válidos para bloquear: {lista}")
             return
-        set_chat_setting(chat.id, nightmode_block=",".join(validos))
-        etiquetas = ", ".join(_NIGHT_TYPES[t][0] for t in validos)
-        await reply_html(
-            msg,
-            f"🎛 De noche (modo selectivo) no se podrá enviar: {etiquetas}.",
+        _NM_PENDING.pop(chat.id, None)
+        set_chat_setting(
+            chat.id, nightmode_block=",".join(validos), nightmode_block_set=1
         )
+        texto, kb = _nm_after_block_saved(chat.id, validos)
+        await _nm_reply(msg, texto, kb)
+        await log_event(chat.id, f"🌙 Bloqueo de noche: {_nm_block_labels(validos)}.")
         return
 
-    # Horario: "23:00 07:00" o "23:00-07:00"
+    # Horario: "23:00 07:00" o "23:00-07:00", con modo opcional: full | parcial.
     tokens = list(args)
     if len(tokens) == 1 and "-" in tokens[0]:
         tokens = tokens[0].split("-", 1)
+    modo_final = ""
+    if len(tokens) > 2:
+        modo_final = _norm_zona(tokens[2])
+        tokens = tokens[:2]
+        if modo_final not in ("full", "completo", "selectivo", "selectiva", "parcial"):
+            await reply_html(
+                msg,
+                "⏰ Uso: <code>/modo_nocturno 23:00 07:00 [full|parcial]</code>.",
+            )
+            return
     if len(tokens) < 2 or not TIME_RE.match(tokens[0]) or not TIME_RE.match(tokens[1]):
         await reply_html(
             msg,
-            "⏰ Uso: <code>/modo_nocturno 23:00 07:00</code> (hora del grupo).",
+            "⏰ Uso: <code>/modo_nocturno 23:00 07:00</code> — añade <code>full</code> o "
+            "<code>parcial</code> para el modo. Ejemplo: "
+            "<code>/modo_nocturno 23:00 07:00 parcial</code>.",
         )
+        return
+    if modo_final:
+        nuevo = "selectivo" if modo_final in ("selectivo", "selectiva", "parcial") else "full"
+        set_chat_setting(chat.id, nightmode_mode=nuevo)
+        cfg = ensure_chat(chat.id)
+
+    modo = (cfg.get("nightmode_mode") or "full").strip()
+    zona = (cfg.get("nightmode_tz") or "").strip()
+    if not zona:
+        set_chat_setting(
+            chat.id,
+            nightmode_start=tokens[0],
+            nightmode_end=tokens[1],
+            nightmode_enabled=0,
+            nightmode_active=0,
+        )
+        await _nm_reply(
+            msg,
+            "🌙 Horario guardado, pero primero necesito tu <b>país</b> para saber "
+            "la zona horaria y qué hora es en tu grupo.\n"
+            "Escribe: <code>/modo_nocturno zona [país]</code> — "
+            "Ejemplo: <code>/modo_nocturno zona Colombia</code>",
+            _nm_country_keyboard(),
+        )
+        return
+    if modo == "selectivo" and not _nm_block_ready(cfg):
+        set_chat_setting(
+            chat.id,
+            nightmode_start=tokens[0],
+            nightmode_end=tokens[1],
+            nightmode_enabled=0,
+            nightmode_active=0,
+        )
+        await _nm_reply(msg, _nm_ask_block_text(), _nm_block_keyboard(chat.id))
         return
     set_chat_setting(
         chat.id,
         nightmode_start=tokens[0],
         nightmode_end=tokens[1],
+        nightmode_enabled=1,
         nightmode_active=0,
     )
-    ztxt = f" (hora de <code>{html.escape(zona)}</code>)" if zona else ""
-    aviso = ""
-    if not zona:
-        aviso = "\n\n💡 Define tu zona horaria con <code>/modo_nocturno zona <país></code> para que los horarios se apliquen bien."
-    await reply_html(
-        msg,
-        f"🌙 Listo: de <b>{tokens[0]}</b> a <b>{tokens[1]}</b>{ztxt} el grupo se gestionará "
-        f"solo ({'selectivo' if modo == 'selectivo' else 'full'}).{aviso}",
-    )
+    cfg = ensure_chat(chat.id)
+    texto, kb = _nm_on_message(cfg)
+    await _nm_reply(msg, texto, kb)
     await log_event(chat.id, f"🌙 Modo nocturno configurado: {tokens[0]} → {tokens[1]}.")
-
 
 @admin_only
 async def cmd_disable(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -4056,7 +4594,7 @@ async def _check_nightmodes() -> None:
     rows = db.fetchall(
         "SELECT chat_id, nightmode_start, nightmode_end, nightmode_utc_offset, "
         "nightmode_tz, nightmode_active, saved_permissions FROM chat_settings "
-        "WHERE nightmode_start != '' AND nightmode_end != ''"
+        "WHERE nightmode_start != '' AND nightmode_end != '' AND nightmode_enabled = 1"
     )
     for row in rows:
         chat_id = int(row["chat_id"])
@@ -8452,7 +8990,14 @@ def _connect_panel_text(settings: Dict[str, Any], titulo: str) -> str:
         else "desactivado"
     )
     canal = (settings.get("force_channel") or "").strip() or "desactivado"
-    noche = (settings.get("nightmode_start") or "").strip() or "desactivado"
+    noche = (settings.get("nightmode_start") or "").strip()
+    if noche and (settings.get("nightmode_end") or "").strip():
+        estado_noche = (
+            "activo" if int(settings.get("nightmode_enabled") or 0) else "apagado"
+        )
+        noche = f"{noche} → {settings.get('nightmode_end')} ({estado_noche})"
+    else:
+        noche = "desactivado"
     return (
         f"🔗 <b>Panel de {html.escape(titulo)}</b>\n\n"
         f"✅ Verificación: <b>{verif}</b>\n"
