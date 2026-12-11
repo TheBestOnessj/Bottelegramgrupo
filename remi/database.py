@@ -436,6 +436,14 @@ class Database:
         )
         self.execute(
             """
+            CREATE TABLE IF NOT EXISTS bot_config (
+                key TEXT PRIMARY KEY,
+                value TEXT DEFAULT ''
+            )
+            """
+        )
+        self.execute(
+            """
             CREATE TABLE IF NOT EXISTS i18n_cache (
                 lang TEXT NOT NULL,
                 src_hash TEXT NOT NULL,

@@ -988,11 +988,12 @@ MODULES: Dict[str, Dict[str, Any]] = {
     "Feedback": {
         "emoji": "📨",
         "status": "done",
-        "desc": "Envía tus comentarios, sugerencias o errores directamente al equipo del bot sin salir del chat.",
+        "desc": "Envía tus comentarios, sugerencias o errores al equipo del bot. Los reportes llegan al tema (topic) «Feedback / Devs» del grupo de soporte y se avisa a los desarrolladores con un 🔔.",
         "commands": [
             ("/feedback [texto]", "Cualquier comentario para el equipo."),
             ("/sugerir [texto]", "Sugiere una función nueva."),
             ("/bug [texto]", "Reporta un error (puedes responder al mensaje del problema)."),
+            ("/feedback_destino", "(Admin) fija el tema/grupo al que llegan los reportes."),
         ],
         "examples": "/bug El comando /q no responde cuando respondo a un sticker",
     },
@@ -7827,6 +7828,46 @@ async def on_bot_added(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
         logger.warning("No pude saludar al agregarme en %s: %s", chat.id, exc)
 
 
+def get_bot_config(key: str, default: str = "") -> str:
+    row = db.fetchone("SELECT value FROM bot_config WHERE key = %s", (key,))
+    if not row:
+        return default
+    return (row.get("value") if row.get("value") is not None else default) or default
+
+
+def set_bot_config(key: str, value: str) -> None:
+    db.execute(
+        "INSERT INTO bot_config (key, value) VALUES (%s, %s) "
+        "ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value",
+        (key, value),
+    )
+
+
+@admin_only
+async def cmd_feedback_destino(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """Fija el tema (topic) del grupo de soporte al que llegan los reportes."""
+    msg = update.effective_message
+    chat = update.effective_chat
+    if not msg or not chat or chat.type == ChatType.PRIVATE:
+        await msg.reply_text(
+            "Usa este comando dentro del grupo de soporte, en el tema (topic) "
+            "<b>Feedback / Devs</b> donde quieres recibir los reportes."
+        )
+        return
+    thread = getattr(msg, "message_thread_id", None)
+    if msg.reply_to_message is not None:
+        thread = getattr(msg.reply_to_message, "message_thread_id", thread)
+    set_bot_config("feedback_chat", str(chat.id))
+    set_bot_config("feedback_topic", str(thread) if thread else "")
+    extra = f" y al tema <b>#{thread}</b>" if thread else " (sin tema)"
+    await reply_html(
+        msg,
+        f"📨 Listo: los reportes de feedback llegarán a este chat{extra}.\n"
+        "Cuando llegue uno se avisará a los desarrolladores con un 🔔.",
+    )
+    await log_event(chat.id, f"📨 Feedback destino fijado: {chat.id} tema {thread}.")
+
+
 async def cmd_feedback(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     """/feedback | /sugerir | /bug [texto] — reportes directos al equipo del bot."""
     msg = update.effective_message
@@ -7862,23 +7903,37 @@ async def cmd_feedback(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
         f"• Chat: <code>{chat.id if chat else 'privado'}</code>\n\n"
         f"{html.escape(texto[:1500])}"
     )
-    destinos: set
-    if FEEDBACK_CHAT:
-        # Hay un chat de destino (grupo/canal del equipo): los reportes van ahí
-        # y NO se satura el privado de cada desarrollador.
-        destinos = {FEEDBACK_CHAT}
-    else:
-        # Sin chat configurado: se avisa por privado a los desarrolladores.
-        destinos = set(SUDO_USERS)
+    # Aviso: 🔔 mención a los desarrolladores para que Telegram les notifique.
+    mencion = "".join(f'<a href="tg://user?id={sid}">🔔</a>' for sid in SUDO_USERS)
+    if mencion:
+        resumen += f"\n\n{mencion}"
+    # Destino: el tema «Feedback / Devs» (se fija con /feedback_destino) o FEEDBACK_CHAT.
+    dest_chat = get_bot_config("feedback_chat") or (FEEDBACK_CHAT or "")
+    dest_topic = get_bot_config("feedback_topic") or ""
     enviados = 0
-    for destino in destinos:
+    if dest_chat:
         try:
-            await context.bot.send_message(
-                destino, resumen, parse_mode=ParseMode.HTML, disable_web_page_preview=True
-            )
+            cid = int(dest_chat) if str(dest_chat).lstrip("-").isdigit() else dest_chat
+            kw = {
+                "chat_id": cid, "text": resumen,
+                "parse_mode": ParseMode.HTML, "disable_web_page_preview": True,
+            }
+            if str(dest_topic).isdigit():
+                kw["message_thread_id"] = int(dest_topic)
+            await context.bot.send_message(**kw)
             enviados += 1
         except TelegramError:
-            continue
+            pass
+    if not enviados:
+        # Sin destino configurado: se avisa por privado a los desarrolladores.
+        for destino in SUDO_USERS:
+            try:
+                await context.bot.send_message(
+                    destino, resumen, parse_mode=ParseMode.HTML, disable_web_page_preview=True
+                )
+                enviados += 1
+            except TelegramError:
+                continue
     if enviados:
         await msg.reply_text(
             "✅ ¡Gracias! Tu reporte fue enviado al equipo del bot. 📨"
@@ -9046,6 +9101,9 @@ async def main() -> None:
     # Reportes de testers: /feedback · /sugerir · /bug
     application.add_handler(
         CommandHandler(["feedback", "sugerir", "sugerencia", "bug"], cmd_feedback)
+    )
+    application.add_handler(
+        CommandHandler(["feedback_destino", "feedback_topic"], cmd_feedback_destino)
     )
 
     # Desarrolladores (analítica del bot; solo para SUDO_USERS)
