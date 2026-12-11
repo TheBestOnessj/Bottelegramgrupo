@@ -922,13 +922,16 @@ MODULES: Dict[str, Dict[str, Any]] = {
     "Modo Nocturno": {
         "emoji": "🌙",
         "status": "done",
-        "desc": "Silencia el grupo automáticamente por horarios (por ejemplo, de noche) y lo reabre solo por la mañana. Se ajusta a tu zona horaria con el desfase UTC.",
+        "desc": "Gestiona el grupo automáticamente por horarios, con la zona horaria de tu país. Dos modos: full (cierra el grupo salvo admins) o selectivo (eliges qué no se puede enviar). Con /free dejas hablar a alguien y le quitas las sanciones.",
         "commands": [
-            ("/modo_nocturno [inicio] [fin]", "Define el horario de silencio, p. ej. 23:00 07:00."),
-            ("/modo_nocturno [inicio] [fin] [desfase]", "Igual pero con tu desfase UTC (ej. -5 para Latinoamérica)."),
+            ("/modo_nocturno [inicio] [fin]", "Define el horario, p. ej. 23:00 07:00."),
+            ("/modo_nocturno zona [país]", "Pone tu zona horaria por país (Colombia, España, México…)."),
+            ("/modo_nocturno modo full|selectivo", "Full cierra todo; selectivo deja elegir qué bloquear."),
+            ("/modo_nocturno bloquear [tipos]", "En selectivo: qué no enviar (texto, videos, audios…)."),
             ("/modo_nocturno off", "Desactiva el modo nocturno y reabre el grupo."),
+            ("/free [usuario]", "Deja hablar a ese usuario (incluso de noche) y le quita advertencias."),
         ],
-        "examples": "/modo_nocturno 23:00 07:00 -5",
+        "examples": "/modo_nocturno 23:00 07:00\n/modo_nocturno zona Colombia\n/modo_nocturno modo selectivo\n/free",
     },
     "Notas": {
         "emoji": "📝",
@@ -2110,6 +2113,38 @@ async def cmd_unwarn(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None
         f"✅ Advertencia retirada a <b>{html.escape(target_name)}</b>: "
         f"ahora tiene <b>{new_count}</b>.",
     )
+
+
+@admin_only
+async def cmd_free(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """/free — deja hablar al usuario (incluso con modo nocturno) y le quita sanciones."""
+    msg = update.effective_message
+    chat = update.effective_chat
+    if not msg or not chat or chat.type == ChatType.PRIVATE:
+        return
+    target_id, target_name, _ = await resolve_mod_target(update, context)
+    if target_id is None:
+        await reply_html(
+            msg,
+            "Uso: responde al mensaje del usuario con <code>/free</code> "
+            "(o <code>/free @usuario</code>).",
+        )
+        return
+    # 1) Dar permiso de hablar (aunque haya modo nocturno o silencio).
+    try:
+        await chat.restrict_member(target_id, permissions=UNMUTE_PERMISSIONS)
+    except TelegramError as exc:
+        logger.warning("No pude dar permiso de hablar a %s en %s: %s", target_id, chat.id, exc)
+    # 2) Quitar advertencias.
+    db.execute(
+        "DELETE FROM warns WHERE chat_id = %s AND user_id = %s", (chat.id, target_id)
+    )
+    await reply_html(
+        msg,
+        f"✅ <b>{html.escape(target_name or '')}</b> ya puede hablar (incluso de noche) "
+        "y se le quitaron las advertencias.",
+    )
+    await log_event(chat.id, f"🕊 /free: {target_name} puede hablar y sin advertencias.")
 
 
 async def cmd_warns(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -3704,9 +3739,58 @@ async def cmd_logchannel(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
 
 # ------------------------------ Modo nocturno -------------------------------
 
-def _is_night(start: str, end: str, offset: int) -> bool:
-    now = datetime.now(timezone.utc) + timedelta(hours=offset)
-    cur = now.hour * 60 + now.minute
+# Zona horaria por país / ciudad del administrador (para no lidiar con UTC).
+_A = str.maketrans("áéíóúüñ", "aeiouun")
+
+
+def _norm_zona(s: str) -> str:
+    return (s or "").strip().lower().translate(_A)
+
+
+_ZONA_PAISES = {
+    "colombia": "America/Bogota", "mexico": "America/Mexico_City",
+    "peru": "America/Lima", "chile": "America/Santiago",
+    "argentina": "America/Argentina/Buenos_Aires", "espana": "Europe/Madrid",
+    "madrid": "Europe/Madrid", "venezuela": "America/Caracas",
+    "ecuador": "America/Guayaquil", "bolivia": "America/La_Paz",
+    "paraguay": "America/Asuncion", "uruguay": "America/Montevideo",
+    "costa rica": "America/Costa_Rica", "panama": "America/Panama",
+    "guatemala": "America/Guatemala", "honduras": "America/Tegucigalpa",
+    "el salvador": "America/El_Salvador", "nicaragua": "America/Managua",
+    "republica dominicana": "America/Santo_Domingo", "cuba": "America/Havana",
+    "puerto rico": "America/Puerto_Rico", "brasil": "America/Sao_Paulo",
+    "brazil": "America/Sao_Paulo", "eeuu": "America/New_York",
+    "usa": "America/New_York", "estados unidos": "America/New_York",
+}
+
+
+def _resolver_zona(txt: str) -> Optional[str]:
+    """País/ciudad → zona IANA, o acepta un nombre IANA directo (America/Bogota)."""
+    q = _norm_zona(txt)
+    if not q:
+        return None
+    if q in _ZONA_PAISES:
+        return _ZONA_PAISES[q]
+    if "/" in (txt or ""):
+        return txt.strip()
+    return None
+
+
+def _local_minutes(tz_name: str, offset: int) -> int:
+    """Minuto del día (0..1439) en la zona del grupo; si no hay, usa desfase UTC."""
+    if tz_name:
+        try:
+            from zoneinfo import ZoneInfo
+            now = datetime.now(ZoneInfo(tz_name))
+            return now.hour * 60 + now.minute
+        except Exception:  # noqa: BLE001
+            pass
+    now = datetime.now(timezone.utc) + timedelta(hours=offset or 0)
+    return now.hour * 60 + now.minute
+
+
+def _is_night(start: str, end: str, tz_name: str = "", offset: int = 0) -> bool:
+    cur = _local_minutes(tz_name, offset)
     try:
         s_h, s_m = (int(x) for x in start.split(":"))
         e_h, e_m = (int(x) for x in end.split(":"))
@@ -3716,6 +3800,38 @@ def _is_night(start: str, end: str, offset: int) -> bool:
     if s == e:
         return False
     return (cur >= s or cur < e) if s > e else (s <= cur < e)
+
+
+# Tipos que se pueden bloquear en el modo «selectivo» → permiso de Telegram.
+_NIGHT_TYPES: Dict[str, Tuple[str, str]] = {
+    "texto": ("💬 Texto", "can_send_messages"),
+    "fotos": ("📷 Fotos", "can_send_photos"),
+    "videos": ("🎬 Videos", "can_send_videos"),
+    "audios": ("🎵 Audios", "can_send_audios"),
+    "voz": ("🎤 Notas de voz", "can_send_voice_notes"),
+    "video_notas": ("📹 Videonotas", "can_send_video_notes"),
+    "documentos": ("📄 Documentos", "can_send_documents"),
+    "stickers": ("🖼 Stickers y GIFs", "can_send_other_messages"),
+    "encuestas": ("📊 Encuestas", "can_send_polls"),
+}
+
+
+def _build_night_permissions(mode: str, block) -> ChatPermissions:
+    """Permisos del modo nocturno: full = cerrar todo; selectivo = solo lo elegido."""
+    if (mode or "full").lower() != "selectivo":
+        return MUTE_PERMISSIONS
+    flags = {
+        "can_send_messages": True, "can_send_audios": True, "can_send_documents": True,
+        "can_send_photos": True, "can_send_videos": True, "can_send_video_notes": True,
+        "can_send_voice_notes": True, "can_send_polls": True, "can_send_other_messages": True,
+        "can_add_web_page_previews": True, "can_change_info": True, "can_invite_users": True,
+        "can_pin_messages": True, "can_manage_topics": True,
+    }
+    for t in (block or []):
+        flag = _NIGHT_TYPES.get(t, ("", ""))[1]
+        if flag:
+            flags[flag] = False
+    return ChatPermissions(**flags)
 
 
 async def _set_group_muted(chat_id: int, muted: bool, saved: Optional[str] = None) -> None:
@@ -3730,7 +3846,12 @@ async def _set_group_muted(chat_id: int, muted: bool, saved: Optional[str] = Non
                     set_chat_setting(chat_id, saved_permissions=json.dumps(perms.to_dict()))
                 except Exception:
                     pass
-            await bot_state.bot.set_chat_permissions(chat_id, MUTE_PERMISSIONS)
+            cfg = ensure_chat(chat_id)
+            mode = str(cfg.get("nightmode_mode") or "full")
+            block = [t.strip() for t in (cfg.get("nightmode_block") or "").split(",") if t.strip()]
+            await bot_state.bot.set_chat_permissions(
+                chat_id, _build_night_permissions(mode, block)
+            )
         else:
             perms = None
             if saved:
@@ -3745,7 +3866,7 @@ async def _set_group_muted(chat_id: int, muted: bool, saved: Optional[str] = Non
 
 @admin_only
 async def cmd_nightmode(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    """/modo_nocturno 23:00 07:00 [desfase_utc] | off"""
+    """/modo_nocturno — horario, modo (full/selectivo), bloqueo y zona horaria."""
     msg = update.effective_message
     chat = update.effective_chat
     if not msg or not chat or chat.type == ChatType.PRIVATE:
@@ -3754,62 +3875,116 @@ async def cmd_nightmode(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
     args = context.args or []
     inicio = (settings.get("nightmode_start") or "").strip()
     fin = (settings.get("nightmode_end") or "").strip()
+    zona = (settings.get("nightmode_tz") or "").strip()
+    modo = (settings.get("nightmode_mode") or "full").strip()
+    bloque = [t.strip() for t in (settings.get("nightmode_block") or "").split(",") if t.strip()]
+
     if not args:
-        if not inicio or not fin:
-            await reply_html(
-                msg,
-                "🌙 Modo nocturno: desactivado.\n\n"
-                "<code>/modo_nocturno 23:00 07:00</code> <i>silencia el grupo de noche</i>\n"
-                "<code>/modo_nocturno 23:00 07:00 -5</code> <i>con desfase UTC (ej. -5)</i>\n"
-                "<code>/modo_nocturno off</code>",
+        est = f"<b>{inicio}</b> → <b>{fin}</b>" if inicio and fin else "<i>desactivado</i>"
+        z = f" · 🌍 <code>{html.escape(zona)}</code>" if zona else ""
+        if modo == "selectivo":
+            m = "🎛 <b>Selectivo</b> — bloquea: " + (
+                ", ".join(_NIGHT_TYPES.get(t, (t, ""))[0] for t in bloque) or "nada"
             )
-            return
+        else:
+            m = "🔒 <b>Full</b> — nadie escribe salvo admins"
         await reply_html(
             msg,
-            f"🌙 Modo nocturno: <b>{inicio}</b> → <b>{fin}</b> "
-            f"(UTC{settings.get('nightmode_utc_offset') or 0:+d})\n"
-            "<code>/modo_nocturno off</code> para desactivarlo.",
+            f"🌙 Modo nocturno: {est}{z}\n• {m}\n\n"
+            "<code>/modo_nocturno 23:00 07:00</code> <i>poner horario</i>\n"
+            "<code>/modo_nocturno zona Colombia</code> <i>tu país/zona horaria</i>\n"
+            "<code>/modo_nocturno modo full|selectivo</code> <i>tipo de modo noche</i>\n"
+            "<code>/modo_nocturno bloquear videos audios</code> <i>qué bloquear (selectivo)</i>\n"
+            "<code>/modo_nocturno off</code>",
         )
         return
-    if args[0].lower() in ("off", "desactivar", "quitar"):
-        set_chat_setting(
-            chat.id, nightmode_start="", nightmode_end="", nightmode_active=0
-        )
+
+    sub = args[0].lower()
+    if sub in ("off", "desactivar", "quitar"):
+        set_chat_setting(chat.id, nightmode_start="", nightmode_end="", nightmode_active=0)
         await _set_group_muted(chat.id, False, settings.get("saved_permissions") or "")
         await msg.reply_text("🌙 Modo nocturno desactivado. El grupo queda abierto.")
         await log_event(chat.id, "🌙 Modo nocturno desactivado.")
         return
 
-    # Acepta "23:00 07:00" o "23:00-07:00"
+    if sub in ("zona", "tz", "timezone", "horario"):
+        tz = _resolver_zona(" ".join(args[1:]))
+        if not tz:
+            await reply_html(
+                msg,
+                "🌍 No reconozco esa zona. Escribe tu <b>país/ciudad</b> o una zona IANA.\n"
+                "Ejemplos: <code>Colombia</code>, <code>España</code>, <code>México</code>, "
+                "<code>Argentina</code>, <code>America/Bogota</code>.",
+            )
+            return
+        set_chat_setting(chat.id, nightmode_tz=tz)
+        await reply_html(
+            msg,
+            f"🌍 Zona horaria del grupo: <b>{html.escape(tz)}</b>. "
+            "Los horarios del modo nocturno se interpretan en esa zona.",
+        )
+        await log_event(chat.id, f"🌙 Zona horaria: {tz}.")
+        return
+
+    if sub in ("modo", "mode", "tipo"):
+        tipo = (args[1].lower() if len(args) > 1 else "")
+        if tipo not in ("full", "completo", "selectivo", "selectiva", "parcial"):
+            await reply_html(
+                msg,
+                "🎛 Elige el modo: <code>full</code> (cerrar el grupo salvo admins) "
+                "o <code>selectivo</code> (elegir qué no se puede enviar).",
+            )
+            return
+        nuevo = "selectivo" if tipo in ("selectivo", "selectiva", "parcial") else "full"
+        set_chat_setting(chat.id, nightmode_mode=nuevo)
+        await reply_html(msg, f"🎛 Modo nocturno: <b>{nuevo}</b>.")
+        return
+
+    if sub in ("bloquear", "block", "bloqueo"):
+        rest = [_norm_zona(a) for a in args[1:]]
+        if not rest or rest[0] in ("nada", "ninguno", "off"):
+            set_chat_setting(chat.id, nightmode_block="")
+            await reply_html(msg, "🎛 Selectivo: no se bloquea ningún tipo (todo permitido de noche).")
+            return
+        validos = [t for t in rest if t in _NIGHT_TYPES]
+        if not validos:
+            lista = ", ".join(f"<code>{t}</code>" for t in _NIGHT_TYPES)
+            await reply_html(msg, f"Tipos válidos para bloquear: {lista}")
+            return
+        set_chat_setting(chat.id, nightmode_block=",".join(validos))
+        etiquetas = ", ".join(_NIGHT_TYPES[t][0] for t in validos)
+        await reply_html(
+            msg,
+            f"🎛 De noche (modo selectivo) no se podrá enviar: {etiquetas}.",
+        )
+        return
+
+    # Horario: "23:00 07:00" o "23:00-07:00"
     tokens = list(args)
     if len(tokens) == 1 and "-" in tokens[0]:
         tokens = tokens[0].split("-", 1)
     if len(tokens) < 2 or not TIME_RE.match(tokens[0]) or not TIME_RE.match(tokens[1]):
-        await msg.reply_text(
-            "Uso: <code>/modo_nocturno 23:00 07:00 [desfase_utc]</code>",
-            parse_mode=ParseMode.HTML,
+        await reply_html(
+            msg,
+            "⏰ Uso: <code>/modo_nocturno 23:00 07:00</code> (hora del grupo).",
         )
         return
-    offset = 0
-    if len(tokens) > 2:
-        try:
-            offset = int(tokens[2])
-        except ValueError:
-            offset = 0
-    offset = max(-12, min(14, offset))
     set_chat_setting(
         chat.id,
         nightmode_start=tokens[0],
         nightmode_end=tokens[1],
-        nightmode_utc_offset=offset,
         nightmode_active=0,
     )
+    ztxt = f" (hora de <code>{html.escape(zona)}</code>)" if zona else ""
+    aviso = ""
+    if not zona:
+        aviso = "\n\n💡 Define tu zona horaria con <code>/modo_nocturno zona <país></code> para que los horarios se apliquen bien."
     await reply_html(
         msg,
-        f"🌙 Listo: de <b>{tokens[0]}</b> a <b>{tokens[1]}</b> (UTC{offset:+d}) "
-        "el grupo se silenciará solo y volverá a abrirse por la mañana.",
+        f"🌙 Listo: de <b>{tokens[0]}</b> a <b>{tokens[1]}</b>{ztxt} el grupo se gestionará "
+        f"solo ({'selectivo' if modo == 'selectivo' else 'full'}).{aviso}",
     )
-    await log_event(chat.id, f"🌙 Modo nocturno configurado: {tokens[0]} → {tokens[1]} (UTC{offset:+d}).")
+    await log_event(chat.id, f"🌙 Modo nocturno configurado: {tokens[0]} → {tokens[1]}.")
 
 
 @admin_only
@@ -3879,7 +4054,7 @@ async def _check_nightmodes() -> None:
         return
     rows = db.fetchall(
         "SELECT chat_id, nightmode_start, nightmode_end, nightmode_utc_offset, "
-        "nightmode_active, saved_permissions FROM chat_settings "
+        "nightmode_tz, nightmode_active, saved_permissions FROM chat_settings "
         "WHERE nightmode_start != '' AND nightmode_end != ''"
     )
     for row in rows:
@@ -3887,6 +4062,7 @@ async def _check_nightmodes() -> None:
         night = _is_night(
             row.get("nightmode_start") or "",
             row.get("nightmode_end") or "",
+            row.get("nightmode_tz") or "",
             int(row.get("nightmode_utc_offset") or 0),
         )
         active = int(row.get("nightmode_active") or 0)
@@ -8804,6 +8980,7 @@ async def main() -> None:
     application.add_handler(CommandHandler(["advertir", "warn"], cmd_warn))
     application.add_handler(CommandHandler(["perdonar", "unwarn"], cmd_unwarn))
     application.add_handler(CommandHandler(["advertencias", "warns"], cmd_warns))
+    application.add_handler(CommandHandler(["free", "liberar"], cmd_free))
     application.add_handler(
         CommandHandler(["limite_advertencias", "warnlimit"], cmd_warnlimit)
     )
