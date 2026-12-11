@@ -296,6 +296,9 @@ class Database:
             "nightmode_end TEXT DEFAULT ''",
             "nightmode_utc_offset INTEGER DEFAULT 0",
             "nightmode_active INTEGER DEFAULT 0",
+            "nightmode_tz TEXT DEFAULT ''",
+            "nightmode_mode TEXT DEFAULT 'full'",
+            "nightmode_block TEXT DEFAULT ''",
             "saved_permissions TEXT DEFAULT ''",
             # Ranking del grupo: cada grupo decide si lo usa (1 = activo).
             "ranking_enabled INTEGER DEFAULT 1",
