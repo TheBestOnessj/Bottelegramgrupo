@@ -3226,12 +3226,26 @@ async def cmd_info(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     if user is None:
         return
 
-    username = f"@{user.username}" if getattr(user, "username", None) else "—"
-    lines = [
-        "ℹ️ <b>Información del usuario</b>",
-        f"👤 Nombre: <b>{html.escape(user.first_name or str(user.id))}</b>",
-        f"🛰 Usuario: <code>{html.escape(username)}</code>",
-        f"🆔 ID: <code>{user.id}</code>",
+    # Datos extra del usuario (bio, si Telegram la deja ver).
+    bio = ""
+    try:
+        full = await context.bot.get_chat(user.id)
+        bio = (getattr(full, "bio", "") or "").strip()
+    except (TelegramError, ValueError):
+        pass
+
+    nombre = html.escape(
+        " ".join(x for x in (user.first_name, user.last_name) if x) or str(user.id)
+    )
+    username = f"@{user.username}" if getattr(user, "username", None) else ""
+    filas: List[Tuple[str, str]] = [
+        ("ID", f"<code>{user.id}</code> 📋"),
+        ("NOMBRE", f"<b>{nombre}</b>"),
+        (
+            "USERNAME",
+            f"<code>{html.escape(username)}</code> 📋" if username else "—",
+        ),
+        ("LINK", f'<a href="tg://user?id={user.id}">AQUÍ</a>'),
     ]
     if chat and chat.type != ChatType.PRIVATE:
         estado = "—"
@@ -3250,7 +3264,7 @@ async def cmd_info(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
             )
         except TelegramError:
             pass
-        lines.append(f"📌 Estado: {estado}")
+        filas.append(("ESTADO", estado))
         row = db.fetchone(
             "SELECT count FROM warns WHERE chat_id = %s AND user_id = %s",
             (chat.id, user.id),
@@ -3258,12 +3272,39 @@ async def cmd_info(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         if row and int(row["count"]) > 0:
             settings = ensure_chat(chat.id)
             limit = int(settings.get("warn_limit") or 3)
-            lines.append(f"⚠️ Advertencias: <b>{int(row['count'])}/{limit}</b>")
+            filas.append(("ADVERTENCIAS", f"⚠️ <b>{int(row['count'])}/{limit}</b>"))
+    if bio:
+        filas.append(("BIO", html.escape(bio)))
     comunes = await _grupos_en_comun(context.bot, user.id)
-    lines.append(
-        f"👥 Grupos en común con el bot: <b>{comunes if comunes is not None else '—'}</b>"
+    filas.append(
+        ("GRUPOS", f"<b>{comunes if comunes is not None else '—'}</b> en común")
     )
-    texto = "\n".join(lines)
+
+    # Tarjeta tipo tabla: etiquetas » CAMPO a la izquierda, valores a la derecha.
+    def _fila(label: str, valor: str) -> str:
+        return f"│ » <b>{label}</b>{' ' * max(1, 13 - len(label))}{valor}"
+
+    texto = "\n".join(
+        [
+            "✨🌿🕊️ ⋆ 🕊️🌿✨",
+            "🍎 <b>INFORMACIÓN DEL USUARIO</b> 🍎",
+            "┌──────────────────────────────",
+            *(_fila(label, valor) for label, valor in filas),
+            "└──────────────────────────────",
+            "✨🌿🕊️ ⋆ 🕊️🌿✨",
+        ]
+    )
+    botones = [[InlineKeyboardButton("🔗 Ver perfil", url=f"tg://user?id={user.id}")]]
+    if username:
+        botones.append(
+            [
+                InlineKeyboardButton(
+                    "📛 Abrir username", url=f"https://t.me/{user.username}"
+                )
+            ]
+        )
+    kb = InlineKeyboardMarkup(botones)
+
     # Foto de perfil del usuario (si la tiene pública).
     try:
         fotos = await context.bot.get_user_profile_photos(user.id, limit=1)
@@ -3272,11 +3313,15 @@ async def cmd_info(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
                 photo=fotos.photos[0][-1].file_id,
                 caption=texto,
                 parse_mode=ParseMode.HTML,
+                reply_markup=kb,
             )
             return
     except TelegramError:
         pass
-    await _send_html(chat, texto)
+    try:
+        await msg.reply_text(texto, parse_mode=ParseMode.HTML, reply_markup=kb)
+    except BadRequest:
+        await msg.reply_text(texto, reply_markup=kb)
 
 # ==============================================================================
 # 15. REGLAS, BIENVENIDA Y DESPEDIDA
