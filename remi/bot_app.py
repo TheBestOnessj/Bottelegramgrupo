@@ -8524,8 +8524,8 @@ async def on_bot_added(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
 # solicitudes en paralelo y, para no llenar el grupo de avisos, el bot NO
 # escribe nada mientras trabaja — un solo mensaje al terminar con el resumen.
 # El estado en vivo se consulta con /solicitudes, sin generar spam.
-JOIN_REQUEST_CONCURRENCY = 10    # solicitudes resueltas en paralelo
-JOIN_REQUEST_CHUNK_PAUSE = 0.3   # pausa entre tandas (máx. ~30 llamadas/s a la API)
+JOIN_REQUEST_CONCURRENCY = 25    # solicitudes resueltas en paralelo
+JOIN_REQUEST_CHUNK_PAUSE = 0.1   # pausa entre tandas (el reintento cubre el flood)
 JOIN_REQUEST_LOG_WINDOW = 60     # ventana para agrupar los avisos al canal de logs
 JOIN_REQUEST_CLEAN_DAYS = 30     # días que se guardan las solicitudes ya resueltas
 
@@ -8605,15 +8605,15 @@ async def _apply_join_request(bot, chat_id: int, user_id: int, approve: bool) ->
     accion = (
         bot.approve_chat_join_request if approve else bot.decline_chat_join_request
     )
-    for intento in (1, 2):
+    for intento in (1, 2, 3, 4):
         try:
             await accion(chat_id, user_id)
             return "ok"
         except RetryAfter as exc:
-            # Telegram pide esperar (flood): se espera y se reintenta una vez.
-            if intento == 2:
+            # Telegram pide esperar (flood): se espera y se reintenta.
+            if intento == 4:
                 return f"error: flood-wait de {exc.retry_after}s"
-            await asyncio.sleep(min(int(exc.retry_after) + 1, 120))
+            await asyncio.sleep(min(float(exc.retry_after) + 0.5, 60))
         except BadRequest as exc:
             # Ojo: Telegram devuelve códigos (USER_ALREADY_PARTICIPANT…) pero
             # python-telegram-bot puede "prettificarlos"; se compara en
@@ -8627,6 +8627,8 @@ async def _apply_join_request(bot, chat_id: int, user_id: int, approve: bool) ->
         except Forbidden as exc:
             return f"sin_permiso:{exc}"
         except TelegramError as exc:
+            return f"error:{exc}"
+        except Exception as exc:  # noqa: BLE001 — una solicitud rara no mata el lote
             return f"error:{exc}"
     return "error: sin resultado"
 
@@ -8716,47 +8718,20 @@ async def _process_join_requests(
         error_lote = str(exc) or type(exc).__name__
         logger.exception("Lote de solicitudes de %s interrumpido: %s", chat.id, exc)
 
-    titulo = "aceptadas" if approve else "rechazadas"
     icono = "✅" if approve else "👢"
-    duracion = format_duration(timedelta(seconds=max(int(time.time() - inicio), 1)))
-    # Mensaje protagonista: se aceptaron las solicitudes y cuántas.
-    if ok == 1:
-        recuento = f"Se {'aceptó' if approve else 'rechazó'} 1 solicitud de unión"
-    else:
-        recuento = f"Se {'aceptaron' if approve else 'rechazaron'} {ok} solicitudes de unión"
-    lineas = [f"{icono} <b>{recuento}</b> <i>(en {duracion})</i>"]
-    if ya_dentro:
-        lineas.append(f"👤 Ya estaban dentro del grupo: <b>{ya_dentro}</b>")
-    if caducadas:
-        lineas.append(f"🗑️ Solicitudes retiradas o caducadas: <b>{caducadas}</b>")
-    if fallos:
-        muestra = ", ".join(fallos[:5]) + ("…" if len(fallos) > 5 else "")
-        lineas.append(f"⚠️ No se pudieron procesar: <b>{len(fallos)}</b> ({muestra})")
-    if abortado:
-        lineas.append(
-            "⛔ Me detuve: "
-            f"{html.escape(abortado)}\n<i>Revisa que el bot siga en el grupo y tenga "
-            "el permiso de <b>invitar usuarios</b>.</i>"
-        )
-    if error_lote:
-        lineas.append(
-            "⚠️ El lote se interrumpió por un error interno: "
-            f"<i>{html.escape(error_lote)}</i>"
-        )
-    if abortado or fallos or error_lote:
-        lineas.append(
-            "<i>Lo que no se pudo resolver sigue pendiente: vuelve a lanzar "
-            "<code>/aceptar_todas</code> y continúa donde quedó.</i>"
-        )
-    # Único mensaje de todo el lote (sin avisos intermedios: cero spam) y con
-    # reintentos/respaldo: este aviso tiene que llegar al chat SIEMPRE.
+    # Mensaje CORTO: cuántas se aceptaron y, solo si algo falló, cuántas no.
+    lineas = [
+        f"{icono} Se {'aceptaron' if approve else 'rechazaron'} {ok} solicitudes de unión"
+    ]
+    procesadas = ok + ya_dentro + caducadas + len(fallos)
+    otros = len(fallos) + caducadas + max(0, total - procesadas)
+    if otros:
+        linea_fallo = f"⚠️ No se pudieron {'aceptar' if approve else 'rechazar'} {otros}"
+        if abortado:
+            linea_fallo += " (sin permiso de invitar usuarios)"
+        lineas.append(linea_fallo)
+    # Único mensaje de todo el lote y con reintentos/respaldo: llegar al chat SÍ o SÍ.
     await safe_reply_html(msg, "\n".join(lineas), chat=chat, bot=bot)
-    # Y una línea al canal de registros con el resultado (uno por lote).
-    await log_event(
-        chat.id,
-        f"{icono} Lote de solicitudes {titulo} con éxito: <b>{ok}</b> "
-        f"de <b>{total}</b> ({duracion}).",
-    )
     logger.info(
         "Lote de solicitudes en %s (%s): %s ok, %s ya dentro, %s caducadas, %s fallos",
         chat.id, verbo, ok, ya_dentro, caducadas, len(fallos),
