@@ -520,6 +520,9 @@ class Database:
             )
             """
         )
+        # Dónde se casaron (grupo de Telegram): se muestra en /info y /relacion.
+        self.ensure_column("marriages", f"married_in {int_type} DEFAULT 0")
+        self.ensure_column("marriages", "married_in_title TEXT DEFAULT ''")
         self.execute(
             f"""
             CREATE TABLE IF NOT EXISTS marriage_proposals (

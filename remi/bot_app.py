@@ -316,6 +316,46 @@ async def reply_html(msg, text: str) -> None:
         await msg.reply_text(text)
 
 
+async def safe_reply_html(msg, text: str, chat=None, bot=None) -> None:
+    """Manda un mensaje SÍ o SÍ (reintentos + respaldos). Nunca lanza.
+
+    Se usa en los avisos importantes (p. ej. el resumen de /aceptar_todas):
+    si el 'reply' falla (flood-wait, mensaje borrado…) se manda suelto al chat
+    y, en último caso, con el bot directamente.
+    """
+    for _ in (1, 2):
+        try:
+            await msg.reply_text(text, parse_mode=ParseMode.HTML)
+            return
+        except BadRequest:
+            try:
+                await msg.reply_text(text)
+                return
+            except RetryAfter as exc:
+                await asyncio.sleep(min(int(exc.retry_after) + 1, 30))
+            except TelegramError:
+                break
+        except RetryAfter as exc:
+            await asyncio.sleep(min(int(exc.retry_after) + 1, 30))
+        except TelegramError:
+            break
+    destino = chat or getattr(msg, "chat", None)
+    try:
+        if destino is not None:
+            await destino.send_message(text, parse_mode=ParseMode.HTML)
+            return
+    except Exception:  # noqa: BLE001 — se prueba el último recurso
+        pass
+    try:
+        cid = getattr(msg, "chat_id", None)
+        if bot is not None and cid:
+            await bot.send_message(cid, text, parse_mode=ParseMode.HTML)
+            return
+    except Exception:  # noqa: BLE001
+        pass
+    logger.warning("No pude enviar el mensaje: %s", text[:120])
+
+
 async def is_user_admin(update: Update, context: ContextTypes.DEFAULT_TYPE) -> bool:
     chat = update.effective_chat
     msg = update.effective_message
@@ -3284,6 +3324,11 @@ async def cmd_info(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         ("LINK", f'<a href="tg://user?id={user.id}">AQUÍ</a>'),
         ("PAREJA", val_pareja),
     ]
+    # Dónde se casaron (grupo de la boda), justo debajo de la pareja.
+    if row_m:
+        lugar_boda = _mar_wedding_place(row_m)
+        if lugar_boda:
+            filas.append(("CASADOS EN", f"💒 {html.escape(lugar_boda)}"))
     if chat and chat.type != ChatType.PRIVATE:
         estado = "—"
         try:
@@ -6189,6 +6234,7 @@ async def cmd_nsfw_toggle(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
 
 ACTION_COOLDOWN_SECONDS = 10
 _action_cooldown: Dict[Tuple[int, int], float] = {}
+_action_notice: Dict[Tuple[int, int], float] = {}
 
 
 async def cmd_action_gif(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -6201,6 +6247,19 @@ async def cmd_action_gif(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
         await msg.reply_text("Estos comandos son para grupos. 🎉")
         return
 
+    try:
+        await _action_gif_core(update, context, msg, chat, user)
+    except Exception as exc:  # noqa: BLE001 — el comando NUNCA se queda callado
+        logger.exception("Error en la acción %s: %s", getattr(msg, "text", ""), exc)
+        try:
+            await msg.reply_text(
+                f"😅 No pude completar la acción. Inténtalo de nuevo en un momento."
+            )
+        except Exception:  # noqa: BLE001
+            pass
+
+
+async def _action_gif_core(update, context, msg, chat, user) -> None:
     source = msg.text or msg.caption or ""
     raw_cmd = source.split()[0].lstrip("/").split("@")[0].lower()
     raw_cmd = ACTION_ALIASES.get(raw_cmd, raw_cmd)
@@ -6211,14 +6270,23 @@ async def cmd_action_gif(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
     if not cfg:
         return
 
-    # Cooldown para que no se spammee el GIF.
+    # Cooldown para que no se spammee el GIF. Si toca esperar, se AVISA (en vez
+    # de no responder nada, que parecía un bug).
     key = (chat.id, user.id)
     ahora = time.monotonic()
     ultimo = _action_cooldown.get(key, 0.0)
-    if ahora - ultimo < ACTION_COOLDOWN_SECONDS:
+    espera = ACTION_COOLDOWN_SECONDS - (ahora - ultimo)
+    if espera > 0:
+        if ahora - _action_notice.get(key, 0.0) >= 3:
+            _action_notice[key] = ahora
+            await msg.reply_text(
+                f"⏳ Espera <b>{max(1, int(round(espera)))}s</b> para usar otra acción 😉",
+                parse_mode=ParseMode.HTML,
+            )
         return
     if len(_action_cooldown) > 5000:
         _action_cooldown.clear()
+        _action_notice.clear()
     _action_cooldown[key] = ahora
 
     if cfg.get("nsfw"):
@@ -8586,64 +8654,77 @@ async def _process_join_requests(
 
     def _marcar(resueltas: List[Tuple[int, str]]) -> None:
         # Una consulta por estado y tanda: con 20.000 filas no se puede hacer
-        # commit solicitud a solicitud.
+        # commit solicitud a solicitud. Un fallo de BD no debe cortar el lote:
+        # lo importante es aprobar y avisar; se registra y se sigue.
         grupos: Dict[str, List[int]] = {}
         for user_id, status in resueltas:
             grupos.setdefault(status, []).append(user_id)
         for status, user_ids in grupos.items():
             marcas = ",".join("%s" for _ in user_ids)
-            db.execute(
-                f"UPDATE join_requests SET status = %s "
-                f"WHERE chat_id = %s AND user_id IN ({marcas})",
-                (status, chat.id, *user_ids),
-            )
-
-    for inicio_tanda in range(0, total, JOIN_REQUEST_CONCURRENCY):
-        tanda = rows[inicio_tanda : inicio_tanda + JOIN_REQUEST_CONCURRENCY]
-        resultados = await asyncio.gather(
-            *(
-                _apply_join_request(bot, chat.id, row["user_id"], approve)
-                for row in tanda
-            )
-        )
-        resueltas: List[Tuple[int, str]] = []
-        for row, resultado in zip(tanda, resultados):
-            user_id = row["user_id"]
-            name = html.escape(str(row.get("user_name") or user_id))
-            if resultado == "ok":
-                ok += 1
-                resueltas.append((user_id, estado))
-            elif resultado == "ya_estaba":
-                ya_dentro += 1
-                resueltas.append((user_id, "approved"))
-            elif resultado == "caducada":
-                caducadas += 1
-                resueltas.append((user_id, "stale"))
-            elif resultado.startswith("sin_permiso"):
-                # Sin el permiso «invitar usuarios» no puedo aprobar ninguna:
-                # se dejan pendientes y se corta el lote.
-                abortado = resultado.split(":", 1)[1]
-            else:
-                fallos.append(name)
-                logger.warning(
-                    "No pude %s la solicitud de %s en %s: %s",
-                    verbo, user_id, chat.id, resultado,
+            try:
+                db.execute(
+                    f"UPDATE join_requests SET status = %s "
+                    f"WHERE chat_id = %s AND user_id IN ({marcas})",
+                    (status, chat.id, *user_ids),
                 )
-        _marcar(resueltas)
-        progreso["hechas"] = min(inicio_tanda + len(tanda), total)
+            except Exception as exc:  # noqa: BLE001 — el aviso no se debe perder
+                logger.warning(
+                    "No pude marcar %s solicitudes de %s como %s: %s",
+                    len(user_ids), chat.id, status, exc,
+                )
 
-        if abortado:
-            break
-        await asyncio.sleep(JOIN_REQUEST_CHUNK_PAUSE)
+    error_lote = ""
+    try:
+        for inicio_tanda in range(0, total, JOIN_REQUEST_CONCURRENCY):
+            tanda = rows[inicio_tanda : inicio_tanda + JOIN_REQUEST_CONCURRENCY]
+            resultados = await asyncio.gather(
+                *(
+                    _apply_join_request(bot, chat.id, row["user_id"], approve)
+                    for row in tanda
+                )
+            )
+            resueltas: List[Tuple[int, str]] = []
+            for row, resultado in zip(tanda, resultados):
+                user_id = row["user_id"]
+                name = html.escape(str(row.get("user_name") or user_id))
+                if resultado == "ok":
+                    ok += 1
+                    resueltas.append((user_id, estado))
+                elif resultado == "ya_estaba":
+                    ya_dentro += 1
+                    resueltas.append((user_id, "approved"))
+                elif resultado == "caducada":
+                    caducadas += 1
+                    resueltas.append((user_id, "stale"))
+                elif resultado.startswith("sin_permiso"):
+                    # Sin el permiso «invitar usuarios» no puedo aprobar ninguna:
+                    # se dejan pendientes y se corta el lote.
+                    abortado = resultado.split(":", 1)[1]
+                else:
+                    fallos.append(name)
+                    logger.warning(
+                        "No pude %s la solicitud de %s en %s: %s",
+                        verbo, user_id, chat.id, resultado,
+                    )
+            _marcar(resueltas)
+            progreso["hechas"] = min(inicio_tanda + len(tanda), total)
+
+            if abortado:
+                break
+            await asyncio.sleep(JOIN_REQUEST_CHUNK_PAUSE)
+    except Exception as exc:  # noqa: BLE001 — el resumen se manda SIEMPRE
+        error_lote = str(exc) or type(exc).__name__
+        logger.exception("Lote de solicitudes de %s interrumpido: %s", chat.id, exc)
 
     titulo = "aceptadas" if approve else "rechazadas"
+    icono = "✅" if approve else "👢"
     duracion = format_duration(timedelta(seconds=max(int(time.time() - inicio), 1)))
-    # Primer y protagonista del mensaje: cuántas se aceptaron con éxito.
+    # Mensaje protagonista: se aceptaron las solicitudes y cuántas.
     if ok == 1:
-        recuento = f"1 solicitud {'aceptada' if approve else 'rechazada'} con éxito"
+        recuento = f"Se {'aceptó' if approve else 'rechazó'} 1 solicitud de unión"
     else:
-        recuento = f"{ok} solicitudes {titulo} con éxito"
-    lineas = [f"✅ <b>{recuento}</b> <i>(en {duracion})</i>"]
+        recuento = f"Se {'aceptaron' if approve else 'rechazaron'} {ok} solicitudes de unión"
+    lineas = [f"{icono} <b>{recuento}</b> <i>(en {duracion})</i>"]
     if ya_dentro:
         lineas.append(f"👤 Ya estaban dentro del grupo: <b>{ya_dentro}</b>")
     if caducadas:
@@ -8657,17 +8738,23 @@ async def _process_join_requests(
             f"{html.escape(abortado)}\n<i>Revisa que el bot siga en el grupo y tenga "
             "el permiso de <b>invitar usuarios</b>.</i>"
         )
-    if abortado or fallos:
+    if error_lote:
+        lineas.append(
+            "⚠️ El lote se interrumpió por un error interno: "
+            f"<i>{html.escape(error_lote)}</i>"
+        )
+    if abortado or fallos or error_lote:
         lineas.append(
             "<i>Lo que no se pudo resolver sigue pendiente: vuelve a lanzar "
             "<code>/aceptar_todas</code> y continúa donde quedó.</i>"
         )
-    # Único mensaje de todo el lote (sin avisos intermedios: cero spam).
-    await reply_html(msg, "\n".join(lineas))
+    # Único mensaje de todo el lote (sin avisos intermedios: cero spam) y con
+    # reintentos/respaldo: este aviso tiene que llegar al chat SIEMPRE.
+    await safe_reply_html(msg, "\n".join(lineas), chat=chat, bot=bot)
     # Y una línea al canal de registros con el resultado (uno por lote).
     await log_event(
         chat.id,
-        f"✅ Lote de solicitudes {titulo} con éxito: <b>{ok}</b> "
+        f"{icono} Lote de solicitudes {titulo} con éxito: <b>{ok}</b> "
         f"de <b>{total}</b> ({duracion}).",
     )
     logger.info(
@@ -9719,12 +9806,13 @@ def _mar_days(married_at: int) -> int:
     return max(1, (int(time.time()) - int(married_at or 0)) // 86400 + 1)
 
 
-def _mar_marriage_create(a: int, b: int) -> None:
+def _mar_marriage_create(a: int, b: int, chat_id: int = 0, chat_title: str = "") -> None:
     x, y = _mar_pair(a, b)
     db.execute(
-        "INSERT INTO marriages (user_a, user_b, married_at) VALUES (%s, %s, %s) "
+        "INSERT INTO marriages (user_a, user_b, married_at, married_in, married_in_title) "
+        "VALUES (%s, %s, %s, %s, %s) "
         "ON CONFLICT (user_a, user_b) DO NOTHING",
-        (x, y, int(time.time())),
+        (x, y, int(time.time()), int(chat_id or 0), (chat_title or "")[:128]),
     )
     _mar_bump(x, "marriages")
     _mar_bump(y, "marriages")
@@ -9733,6 +9821,12 @@ def _mar_marriage_create(a: int, b: int) -> None:
         "(proposer = %s AND target = %s) OR (proposer = %s AND target = %s)",
         (a, b, b, a),
     )
+
+
+def _mar_wedding_place(row: Dict[str, Any]) -> str:
+    """Nombre del grupo donde se casaron (vacío si no se guardó)."""
+    titulo = str(row.get("married_in_title") or "").strip()
+    return titulo
 
 
 def _mar_divorce(a: int, b: int) -> None:
@@ -9822,7 +9916,7 @@ async def cmd_casar(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         return
     # Si la otra persona ya te había propuesto, ¡es boda directa!
     if _mar_proposal(target_id, user.id):
-        _mar_marriage_create(user.id, target_id)
+        _mar_marriage_create(user.id, target_id, chat.id, chat.title or "")
         a = await _user_label(context.bot, user.id)
         b = await _user_label(context.bot, target_id)
         await reply_html(
@@ -9847,6 +9941,8 @@ async def cmd_casar(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         (user.id, target_id, ahora, ahora),
     )
     a = await _user_label(context.bot, user.id)
+    # La otra persona se ETIQUETA (mención clicable) para que le llegue el aviso.
+    objetivo = f'<a href="tg://user?id={target_id}">{html.escape(target_name)}</a>'
     kb = InlineKeyboardMarkup(
         [
             [
@@ -9862,9 +9958,8 @@ async def cmd_casar(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     await _nm_reply(
         msg,
         f"💘 <b>Propuesta de matrimonio</b> 💘\n\n"
-        f"{a} quiere casarse con <b>{html.escape(target_name)}</b>.\n\n"
-        f"{html.escape(target_name)}, ¿aceptas?\n"
-        f"<i>La propuesta caduca en 24 h · Solo {html.escape(target_name)} puede responder.</i>",
+        f"{a} quiere casarse con <b>{objetivo}</b>.\n\n"
+        f"{objetivo}, ¿aceptas?",
         kb,
     )
     await log_event(chat.id, f"💍 Propuesta de matrimonio: {user.id} → {target_id}.")
@@ -9952,19 +10047,23 @@ async def cmd_relacion(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
     except (ValueError, OSError):
         fecha = "—"
     bodas, divorcios = _mar_counters(target_id)
-    texto = "\n".join(
-        [
-            "✨🌿🕊️ ⋆ 🕊️🌿✨",
-            "💍 <b>PAREJA</b> 💍",
-            "┌──────────────────────────────",
-            _mar_row("PAREJA", f"{etiqueta} 💍 {b}"),
-            _mar_row("BODA", fecha),
-            _mar_row("JUNTOS", f"<b>{dias}</b> {'día' if dias == 1 else 'días'} 💞"),
-            _mar_row("HISTORIAL", f"💍 {bodas} boda(s) · 💔 {divorcios} divorcio(s)"),
-            "└──────────────────────────────",
-            "✨🌿🕊️ ⋆ 🕊️🌿✨",
-        ]
-    )
+    lugar_boda = _mar_wedding_place(row)
+    lineas = [
+        "✨🌿🕊️ ⋆ 🕊️🌿✨",
+        "💍 <b>PAREJA</b> 💍",
+        "┌──────────────────────────────",
+        _mar_row("PAREJA", f"{etiqueta} 💍 {b}"),
+        _mar_row("BODA", fecha),
+    ]
+    if lugar_boda:
+        lineas.append(_mar_row("LUGAR", f"💒 {html.escape(lugar_boda)}"))
+    lineas += [
+        _mar_row("JUNTOS", f"<b>{dias}</b> {'día' if dias == 1 else 'días'} 💞"),
+        _mar_row("HISTORIAL", f"💍 {bodas} boda(s) · 💔 {divorcios} divorcio(s)"),
+        "└──────────────────────────────",
+        "✨🌿🕊️ ⋆ 🕊️🌿✨",
+    ]
+    texto = "\n".join(lineas)
     await reply_html(msg, texto)
 
 
@@ -10001,11 +10100,14 @@ async def _handle_marriage_callback(query, data: str, context) -> None:
                 (proposer, target),
             )
             a = await _user_label(context.bot, proposer)
+            b = await _user_label(context.bot, target)
             await query.answer("💔 Propuesta rechazada")
+            # Se etiqueta a AMBOS: quien rechazó y quien fue rechazado (así lo ve).
             await _nm_edit(
                 query,
-                f"💔 <b>Propuesta rechazada</b> 💔\n\n{a}, no fue sí… "
-                "pero hay más peces en el mar 🐟",
+                f"💔 <b>Propuesta rechazada</b> 💔\n\n"
+                f"{b} rechazó la propuesta de {a}.\n\n"
+                f"{a}, no fue sí… pero hay más peces en el mar 🐟",
             )
             return
         # Aceptar: se vuelve a comprobar la monogamia al momento de aceptar.
@@ -10021,7 +10123,12 @@ async def _handle_marriage_callback(query, data: str, context) -> None:
                 query, "💔 No se pudo casar: alguno de los dos ya estaba casado/a."
             )
             return
-        _mar_marriage_create(proposer, target)
+        _mar_marriage_create(
+            proposer,
+            target,
+            getattr(msg.chat, "id", 0) or 0,
+            getattr(msg.chat, "title", "") or "",
+        )
         a = await _user_label(context.bot, proposer)
         b = await _user_label(context.bot, target)
         await query.answer("💍 ¡Felicidades!")
