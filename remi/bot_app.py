@@ -9677,6 +9677,8 @@ async def _user_label(bot, user_id: int) -> str:
         return f'<a href="tg://user?id={user_id}">{nombre}</a>'
     except TelegramError:
         return f'<a href="tg://user?id={user_id}">usuario</a>'
+    except Exception:  # noqa: BLE001 — una etiqueta nunca debe romper el flujo
+        return f'<a href="tg://user?id={user_id}">usuario</a>'
 
 
 async def cmd_ship(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -9781,21 +9783,50 @@ def _mar_days(married_at: int) -> int:
     return max(1, (int(time.time()) - int(married_at or 0)) // 86400 + 1)
 
 
-def _mar_marriage_create(a: int, b: int, chat_id: int = 0, chat_title: str = "") -> None:
+async def _mar_marriage_create(a: int, b: int, chat_id: int = 0, chat_title: str = "") -> None:
+    """Crea el matrimonio (global).
+
+    Solo la fila del matrimonio es imprescindible (con reintentos por si la
+    BD parpadea). Los contadores y la limpieza de propuestas son extras:
+    si fallan, se avisa en el log pero NUNCA deben tumbarse la boda.
+    """
     x, y = _mar_pair(a, b)
-    db.execute(
-        "INSERT INTO marriages (user_a, user_b, married_at, married_in, married_in_title) "
-        "VALUES (%s, %s, %s, %s, %s) "
-        "ON CONFLICT (user_a, user_b) DO NOTHING",
-        (x, y, int(time.time()), int(chat_id or 0), (chat_title or "")[:128]),
-    )
-    _mar_bump(x, "marriages")
-    _mar_bump(y, "marriages")
-    db.execute(
-        "DELETE FROM marriage_proposals WHERE "
-        "(proposer = %s AND target = %s) OR (proposer = %s AND target = %s)",
-        (a, b, b, a),
-    )
+    ultimo: Optional[Exception] = None
+    for intento in range(1, 4):
+        try:
+            db.execute(
+                "INSERT INTO marriages (user_a, user_b, married_at, married_in, married_in_title) "
+                "VALUES (%s, %s, %s, %s, %s) "
+                "ON CONFLICT (user_a, user_b) DO NOTHING",
+                (x, y, int(time.time()), int(chat_id or 0), (chat_title or "")[:128]),
+            )
+            ultimo = None
+            break
+        except Exception as exc:  # noqa: BLE001
+            ultimo = exc
+            logger.warning(
+                "No pude registrar el matrimonio %s/%s (intento %s/3): %s",
+                a,
+                b,
+                intento,
+                exc,
+            )
+            await asyncio.sleep(0.5 * intento)
+    if ultimo is not None:
+        raise ultimo
+    for uid in (x, y):
+        try:
+            _mar_bump(uid, "marriages")
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("No pude sumar el contador de bodas de %s: %s", uid, exc)
+    try:
+        db.execute(
+            "DELETE FROM marriage_proposals WHERE "
+            "(proposer = %s AND target = %s) OR (proposer = %s AND target = %s)",
+            (a, b, b, a),
+        )
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("No pude limpiar las propuestas %s/%s: %s", a, b, exc)
 
 
 def _mar_wedding_place(row: Dict[str, Any]) -> str:
@@ -9811,12 +9842,19 @@ def _mar_divorce(a: int, b: int) -> None:
     _mar_bump(y, "divorces")
 
 
-async def _mar_wedding_gif(msg) -> None:
-    """GIF de celebración (anime) al aceptar el matrimonio."""
-    gif_path = (
-        WEDDING_GIF_PATH if WEDDING_GIF_PATH and os.path.exists(WEDDING_GIF_PATH) else ""
-    )
-    caption = "💍💖 <b>¡Felicidades a los novios!</b> 💖💍"
+async def _mar_wedding_gif(msg, caption: str = "") -> None:
+    """GIF de celebración (anime) al aceptar el matrimonio.
+
+    Siempre deja algo visible en el chat: el GIF con su pie de foto o, como
+    mínimo, el mensaje de felicitación.
+    """
+    caption = caption or "💍💖 <b>¡Felicidades a los novios!</b> 💖💍"
+    gif_path = (WEDDING_GIF_PATH or "").strip()
+    if gif_path and not os.path.exists(gif_path):
+        # Importante: si el GIF configurado no está, se dice en el log (antes
+        # se caía en silencio al mensaje de solo texto y parecía un bug).
+        logger.warning("El GIF de boda configurado no existe: %s", gif_path)
+        gif_path = ""
     if gif_path:
         for cap, parse in ((caption, ParseMode.HTML), (caption, None)):
             try:
@@ -9830,7 +9868,10 @@ async def _mar_wedding_gif(msg) -> None:
             except (TelegramError, OSError) as exc:
                 logger.warning("No pude enviar el GIF de boda %s: %s", gif_path, exc)
                 break
-    await reply_html(msg, caption)
+    try:
+        await reply_html(msg, caption)
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("No pude enviar el mensaje de boda: %s", exc)
 
 
 async def _mar_target(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -9892,7 +9933,7 @@ async def cmd_casar(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     # Si la otra persona ya te había propuesto, ¡es boda directa!
     if _mar_proposal(target_id, user.id):
         try:
-            _mar_marriage_create(user.id, target_id, chat.id, chat.title or "")
+            await _mar_marriage_create(user.id, target_id, chat.id, chat.title or "")
         except Exception as exc:  # noqa: BLE001
             logger.exception(
                 "No pude registrar el matrimonio %s/%s: %s", user.id, target_id, exc
@@ -9910,8 +9951,17 @@ async def cmd_casar(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
             f"💍 ¡{html.escape(target_name)} ya te había propuesto matrimonio! 💖\n\n"
             f"{a} 💍 {b}\n<b>¡Casados!</b>",
         )
-        await _mar_wedding_gif(msg)
-        await log_event(chat.id, f"💍 Matrimonio: {user.id} y {target_id}.")
+        try:
+            await _mar_wedding_gif(
+                msg, f"💍💖 <b>¡Casados!</b> 💖💍\n\n{a} 💍 {b}\n"
+                "<i>Que vivan felices y coman perdices 🕊️</i>"
+            )
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("No pude enviar la celebración de la boda: %s", exc)
+        try:
+            await log_event(chat.id, f"💍 Matrimonio: {user.id} y {target_id}.")
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("No pude registrar la boda en el canal de logs: %s", exc)
         return
     if (
         time.time() - _last_proposal.get(user.id, 0) < PROPOSAL_COOLDOWN
@@ -9962,7 +10012,10 @@ async def cmd_casar(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         f"{objetivo}, ¿aceptas?",
         kb,
     )
-    await log_event(chat.id, f"💍 Propuesta de matrimonio: {user.id} → {target_id}.")
+    try:
+        await log_event(chat.id, f"💍 Propuesta de matrimonio: {user.id} → {target_id}.")
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("No pude registrar la propuesta en el canal de logs: %s", exc)
 
 
 async def cmd_divorciar(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -10179,7 +10232,7 @@ async def _marriage_button_flow(query, msg, user, accion, proposer, target, cont
                 target,
             )
         try:
-            _mar_marriage_create(
+            await _mar_marriage_create(
                 proposer,
                 target,
                 getattr(msg.chat, "id", 0) or 0,
@@ -10198,16 +10251,32 @@ async def _marriage_button_flow(query, msg, user, accion, proposer, target, cont
             return
         a = await _user_label(bot, proposer)
         b = await _user_label(bot, target)
-        await _nm_edit(
-            query,
+        boda = (
             f"💍 <b>¡Casados!</b> 💍\n\n{a} 💍 {b}\n"
-            "<i>Que vivan felices y coman perdices 🕊️</i>",
+            "<i>Que vivan felices y coman perdices 🕊️</i>"
         )
-        await log_event(
-            getattr(msg.chat, "id", 0) or 0,
-            f"💍 Matrimonio: {proposer} y {target}.",
-        )
-        await _mar_wedding_gif(msg)
+        await _nm_edit(query, boda)
+        # La celebración SIEMPRE se manda: no depende de ningún otro paso.
+        try:
+            await _mar_wedding_gif(
+                msg, f"💍💖 <b>¡Casados!</b> 💖💍\n\n{a} 💍 {b}\n"
+                "<i>Que vivan felices y coman perdices 🕊️</i>"
+            )
+        except Exception as exc:  # noqa: BLE001
+            logger.warning(
+                "No pude enviar la celebración de la boda %s/%s: %s",
+                proposer,
+                target,
+                exc,
+            )
+        # El canal de registros es lo último y no debe romper la boda.
+        try:
+            await log_event(
+                getattr(msg.chat, "id", 0) or 0,
+                f"💍 Matrimonio: {proposer} y {target}.",
+            )
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("No pude registrar la boda en el canal de logs: %s", exc)
         return
 
     if accion == "div":
