@@ -9891,7 +9891,18 @@ async def cmd_casar(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         return
     # Si la otra persona ya te había propuesto, ¡es boda directa!
     if _mar_proposal(target_id, user.id):
-        _mar_marriage_create(user.id, target_id, chat.id, chat.title or "")
+        try:
+            _mar_marriage_create(user.id, target_id, chat.id, chat.title or "")
+        except Exception as exc:  # noqa: BLE001
+            logger.exception(
+                "No pude registrar el matrimonio %s/%s: %s", user.id, target_id, exc
+            )
+            await reply_html(
+                msg,
+                "💔 Hubo un error guardando el matrimonio en la base de datos. "
+                "Volved a intentarlo.",
+            )
+            return
         a = await _user_label(context.bot, user.id)
         b = await _user_label(context.bot, target_id)
         await reply_html(
@@ -9910,11 +9921,25 @@ async def cmd_casar(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         return
     _last_proposal[user.id] = time.time()
     ahora = int(time.time())
-    db.execute(
-        "INSERT INTO marriage_proposals (proposer, target, created_at) "
-        "VALUES (%s, %s, %s) ON CONFLICT (proposer, target) DO UPDATE SET created_at = %s",
-        (user.id, target_id, ahora, ahora),
-    )
+    try:
+        db.execute(
+            "INSERT INTO marriage_proposals (proposer, target, created_at) "
+            "VALUES (%s, %s, %s) ON CONFLICT (proposer, target) DO UPDATE SET created_at = %s",
+            (user.id, target_id, ahora, ahora),
+        )
+    except Exception as exc:  # noqa: BLE001 — sin propuesta no hay botones que funcionen
+        logger.exception(
+            "No pude guardar la propuesta de matrimonio %s -> %s: %s",
+            user.id,
+            target_id,
+            exc,
+        )
+        await reply_html(
+            msg,
+            "💔 No pude guardar la propuesta de matrimonio (error de la base de "
+            "datos). Inténtalo de nuevo.",
+        )
+        return
     a = await _user_label(context.bot, user.id)
     # La otra persona se ETIQUETA (mención clicable) para que le llegue el aviso.
     objetivo = f'<a href="tg://user?id={target_id}">{html.escape(target_name)}</a>'
@@ -10043,21 +10068,62 @@ async def cmd_relacion(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
 
 
 async def _handle_marriage_callback(query, data: str, context) -> None:
-    """Botones de matrimonio: aceptar/rechazar propuesta y confirmar divorcio."""
+    """Botones de matrimonio: aceptar/rechazar propuesta y confirmar divorcio.
+
+    Tres reglas para que el botón SIEMPRE funcione:
+    1. El callback se responde de inmediato: el botón nunca se queda girando.
+    2. Ningún fallo se queda en silencio: si algo falla, se avisa en el chat.
+    3. Si la propuesta ya no está en la BD (p. ej. la BD se reinició o la
+       propuesta caducó), el botón sigue valiendo como prueba de la propuesta
+       y la boda se realiza igualmente.
+    """
     msg = query.message
     user = query.from_user
+
+    async def _boton_muerto() -> None:
+        """Último recurso: el botón nunca puede quedarse sin respuesta."""
+        try:
+            await query.answer("⏳ Este botón ya no está disponible.", show_alert=True)
+        except TelegramError:
+            pass
+
     if not msg or not user:
-        await query.answer()
+        await _boton_muerto()
         return
     partes = data.split(":")
     if len(partes) != 4:
-        await query.answer()
+        await _boton_muerto()
         return
     _, accion, a_str, b_str = partes
     if not (a_str.lstrip("-").isdigit() and b_str.lstrip("-").isdigit()):
-        await query.answer()
+        await _boton_muerto()
         return
     proposer, target = int(a_str), int(b_str)
+
+    try:
+        await _marriage_button_flow(
+            query, msg, user, accion, proposer, target, context
+        )
+    except Exception as exc:  # noqa: BLE001 — un botón jamás debe quedarse "muerto"
+        logger.exception("Error en botón de matrimonio (%s): %s", data, exc)
+        try:
+            # Si el callback aún no se respondió, se responde con el error.
+            await query.answer("⚠️ Error interno al procesar el botón.", show_alert=True)
+        except Exception:
+            pass
+        try:
+            await msg.reply_text(
+                "⚠️ No pude completar la acción de matrimonio por un error interno "
+                f"(<code>{html.escape(str(exc) or type(exc).__name__)}</code>). "
+                "Inténtalo de nuevo."
+            )
+        except Exception:
+            pass
+
+
+async def _marriage_button_flow(query, msg, user, accion, proposer, target, context) -> None:
+    """Lógica de los botones de matrimonio (la llama _handle_marriage_callback)."""
+    bot = context.bot
 
     if accion in ("ok", "no"):
         if user.id != target:
@@ -10066,17 +10132,17 @@ async def _handle_marriage_callback(query, data: str, context) -> None:
             )
             return
         _mar_clean_proposals()
-        if not _mar_proposal(proposer, target):
-            await query.answer("⏳ Esa propuesta ya no está disponible.", show_alert=True)
-            return
+        propuesta = _mar_proposal(proposer, target)
+
         if accion == "no":
-            db.execute(
-                "DELETE FROM marriage_proposals WHERE proposer = %s AND target = %s",
-                (proposer, target),
-            )
-            a = await _user_label(context.bot, proposer)
-            b = await _user_label(context.bot, target)
+            if propuesta:
+                db.execute(
+                    "DELETE FROM marriage_proposals WHERE proposer = %s AND target = %s",
+                    (proposer, target),
+                )
             await query.answer("💔 Propuesta rechazada")
+            a = await _user_label(bot, proposer)
+            b = await _user_label(bot, target)
             # Se etiqueta a AMBOS: quien rechazó y quien fue rechazado (así lo ve).
             await _nm_edit(
                 query,
@@ -10085,32 +10151,61 @@ async def _handle_marriage_callback(query, data: str, context) -> None:
                 f"{a}, no fue sí… pero hay más peces en el mar 🐟",
             )
             return
-        # Aceptar: se vuelve a comprobar la monogamia al momento de aceptar.
+
+        # ---- Aceptar ----
+        # La monogamia se re-comprueba al momento de aceptar.
         if _mar_get(proposer) or _mar_get(target):
-            db.execute(
-                "DELETE FROM marriage_proposals WHERE proposer = %s AND target = %s",
-                (proposer, target),
-            )
-            await query.answer(
-                "💍 Alguno de los dos ya está casado/a.", show_alert=True
-            )
+            if propuesta:
+                db.execute(
+                    "DELETE FROM marriage_proposals WHERE proposer = %s AND target = %s",
+                    (proposer, target),
+                )
+            await query.answer("💍 Alguno de los dos ya está casado/a.", show_alert=True)
             await _nm_edit(
                 query, "💔 No se pudo casar: alguno de los dos ya estaba casado/a."
             )
             return
-        _mar_marriage_create(
-            proposer,
-            target,
-            getattr(msg.chat, "id", 0) or 0,
-            getattr(msg.chat, "title", "") or "",
-        )
-        a = await _user_label(context.bot, proposer)
-        b = await _user_label(context.bot, target)
+
+        # IMPORTANTE: se responde al callback ANTES de tocar la BD o la red.
+        # Así el botón reacciona al instante pase lo que pase después.
         await query.answer("💍 ¡Felicidades!")
+
+        if not propuesta:
+            # La propuesta ya no está en la BD (reinicio de datos / caducada),
+            # pero el botón es prueba suficiente de la propuesta: boda igual.
+            logger.info(
+                "Propuesta no encontrada al aceptar; se casa igualmente: %s -> %s",
+                proposer,
+                target,
+            )
+        try:
+            _mar_marriage_create(
+                proposer,
+                target,
+                getattr(msg.chat, "id", 0) or 0,
+                getattr(msg.chat, "title", "") or "",
+            )
+        except Exception as exc:  # noqa: BLE001
+            logger.exception(
+                "No pude registrar el matrimonio %s/%s: %s", proposer, target, exc
+            )
+            await _nm_edit(
+                query,
+                "💔 <b>No se pudo completar la boda</b>\n\n"
+                "<i>Hubo un error guardando el matrimonio en la base de datos. "
+                "Volved a intentarlo.</i>",
+            )
+            return
+        a = await _user_label(bot, proposer)
+        b = await _user_label(bot, target)
         await _nm_edit(
             query,
             f"💍 <b>¡Casados!</b> 💍\n\n{a} 💍 {b}\n"
             "<i>Que vivan felices y coman perdices 🕊️</i>",
+        )
+        await log_event(
+            getattr(msg.chat, "id", 0) or 0,
+            f"💍 Matrimonio: {proposer} y {target}.",
         )
         await _mar_wedding_gif(msg)
         return
@@ -10123,10 +10218,10 @@ async def _handle_marriage_callback(query, data: str, context) -> None:
         if not row or _mar_partner(row, proposer) != target:
             await query.answer("⏳ Ya no están casados.", show_alert=True)
             return
-        _mar_divorce(proposer, target)
-        a = await _user_label(context.bot, proposer)
-        b = await _user_label(context.bot, target)
         await query.answer("💔 Hecho")
+        _mar_divorce(proposer, target)
+        a = await _user_label(bot, proposer)
+        b = await _user_label(bot, target)
         await _nm_edit(
             query,
             f"💔 <b>Divorcio</b> 💔\n\n{a} 💔 {b}\n"
@@ -10136,7 +10231,7 @@ async def _handle_marriage_callback(query, data: str, context) -> None:
 
     if accion == "divno":
         if user.id != proposer:
-            await query.answer()
+            await query.answer("⛔ Esto no va contigo.", show_alert=True)
             return
         await query.answer("😌")
         await _nm_edit(query, "😌 Boda salvada. Para hoy, nada de papeles.")
