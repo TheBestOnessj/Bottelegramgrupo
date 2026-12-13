@@ -27,6 +27,7 @@ from telegram.error import BadRequest, Forbidden, RetryAfter, TelegramError
 from telegram.ext import (
     Application,
     CallbackQueryHandler,
+    ChatJoinRequestHandler,
     ChatMemberHandler,
     CommandHandler,
     ContextTypes,
@@ -756,6 +757,16 @@ MODULES: Dict[str, Dict[str, Any]] = {
         ],
         "examples": "/canal_obligatorio @micanal",
     },
+    "Solicitudes de Unión": {
+        "emoji": "🚪",
+        "status": "done",
+        "desc": "Aprueba (o rechaza) de una sola vez a todos los que pidieron entrar al grupo. El bot registra cada solicitud de unión mientras está activo y con un comando las aceptas todas, sin pasar una por una.",
+        "commands": [
+            ("/aceptar_todas", "Acepta de una vez todas las solicitudes de unión pendientes del grupo."),
+            ("/rechazar_todas", "Rechaza de una vez todas las solicitudes pendientes."),
+        ],
+        "examples": "/aceptar_todas",
+    },
     "Filtros": {
         "emoji": "🔍",
         "status": "done",
@@ -1101,7 +1112,7 @@ FUNCTION_PAGES: List[List[str]] = [
     ],
     [
         "Bloqueos", "Antiflood", "Palabras Prohibidas", "Verificación",
-        "Canal Obligatorio", "Federaciones", "Modo Nocturno",
+        "Canal Obligatorio", "Solicitudes de Unión", "Federaciones", "Modo Nocturno",
     ],
     [
         "Información", "Notas", "Filtros", "Idioma", "Traductor", "Citas",
@@ -1299,6 +1310,8 @@ _QUICK_SECTIONS: List[Tuple[str, List[Tuple[str, str]]]] = [
     ("✅ VERIFICACIÓN Y ACCESO", [
         ("verificacion", "CAPTCHA DE ACCESO."),
         ("canal_obligatorio", "EXIGE UN CANAL."),
+        ("aceptar_todas", "APRUEBA SOLICITUDES."),
+        ("rechazar_todas", "RECHAZA SOLICITUDES."),
     ]),
     ("\U0001f3db\ufe0f FEDERACIONES", [
         ("crear_federacion", "BANEOS COMPARTIDOS."),
@@ -8433,6 +8446,200 @@ async def on_bot_added(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
         logger.warning("No pude saludar al agregarme en %s: %s", chat.id, exc)
 
 
+# ==============================================================================
+# SOLICITUDES DE UNIÓN (aprobarlas o rechazarlas todas de una vez)
+# ==============================================================================
+
+JOIN_REQUEST_DELAY = 0.12  # pausa entre solicitudes para no saturar la API
+JOIN_REQUEST_CLEAN_DAYS = 30  # días que se guardan las solicitudes ya resueltas
+
+
+async def on_chat_join_request(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """Registra cada solicitud de unión para poder aprobarla luego en lote."""
+    request = getattr(update, "chat_join_request", None)
+    if not request or not request.chat or not request.from_user:
+        return
+    chat = request.chat
+    user = request.from_user
+    if chat.type not in (ChatType.GROUP, ChatType.SUPERGROUP):
+        return
+    name = (
+        " ".join(p for p in (user.first_name, user.last_name) if p)
+        or user.username
+        or str(user.id)
+    )
+    # Si el usuario vuelve a pedir acceso, su solicitud vuelve a quedar pendiente.
+    db.execute(
+        """
+        INSERT INTO join_requests (chat_id, user_id, user_name, username, requested_at, status)
+        VALUES (%s, %s, %s, %s, %s, 'pending')
+        ON CONFLICT (chat_id, user_id) DO UPDATE SET
+            user_name = EXCLUDED.user_name,
+            username = EXCLUDED.username,
+            requested_at = EXCLUDED.requested_at,
+            status = 'pending'
+        """,
+        (chat.id, user.id, name, user.username or "", int(time.time())),
+    )
+    remember_chat_title(chat.id, chat.title or "")
+    logger.info("Solicitud de unión de %s (%s) en el chat %s", user.id, name, chat.id)
+    await log_event(
+        chat.id,
+        f"🚪 <b>Solicitud de unión</b>: {_format_user_mention(user)} "
+        f"(<code>{user.id}</code>) quiere entrar. "
+        "Aprueba todas las pendientes con <code>/aceptar_todas</code>.",
+    )
+
+
+async def _process_join_requests(
+    update: Update, context: ContextTypes.DEFAULT_TYPE, approve: bool
+) -> None:
+    """Aprueba (o rechaza) de una sola vez todas las solicitudes de unión pendientes."""
+    msg = update.effective_message
+    chat = update.effective_chat
+    if not msg or not chat:
+        return
+    if chat.type == ChatType.PRIVATE:
+        await reply_html(
+            msg,
+            "⚠️ Este comando se usa <b>dentro del grupo</b>, no en el privado.",
+        )
+        return
+
+    # Las solicitudes ya resueltas se guardan un tiempo por si acaso y luego se limpian.
+    db.execute(
+        "DELETE FROM join_requests WHERE status != 'pending' AND requested_at < %s",
+        (int(time.time()) - JOIN_REQUEST_CLEAN_DAYS * 24 * 3600,),
+    )
+
+    rows = db.fetchall(
+        "SELECT user_id, user_name FROM join_requests "
+        "WHERE chat_id = %s AND status = 'pending' ORDER BY requested_at ASC",
+        (chat.id,),
+    )
+    if not rows:
+        await reply_html(
+            msg,
+            "ℹ️ No hay solicitudes de unión pendientes en este grupo.\n\n"
+            "<i>El bot registra las solicitudes que llegan mientras está activo; "
+            "las que lleguen ahora podrás aprobarlas todas con "
+            "<code>/aceptar_todas</code>.</i>",
+        )
+        return
+
+    accion = "aprobar" if approve else "rechazar"
+    estado = "approved" if approve else "declined"
+    progreso = await msg.reply_text(
+        f"⏳ Voy a {accion} <b>{len(rows)}</b> solicitudes de unión…",
+        parse_mode=ParseMode.HTML,
+    )
+
+    ok = 0
+    ya_dentro = 0
+    caducadas = 0
+    fallos: List[str] = []
+    abortado = ""
+
+    def _marcar(user_id: int, status: str) -> None:
+        db.execute(
+            "UPDATE join_requests SET status = %s WHERE chat_id = %s AND user_id = %s",
+            (status, chat.id, user_id),
+        )
+
+    for indice, row in enumerate(rows, start=1):
+        user_id = row["user_id"]
+        name = html.escape(str(row.get("user_name") or user_id))
+        try:
+            # Se intenta dos veces: si Telegram pide esperar (RetryAfter), se
+            # espera lo indicado y se reintenta una sola vez.
+            for intento in (1, 2):
+                try:
+                    if approve:
+                        await context.bot.approve_chat_join_request(chat.id, user_id)
+                    else:
+                        await context.bot.decline_chat_join_request(chat.id, user_id)
+                    break
+                except RetryAfter as exc:
+                    if intento == 2:
+                        raise
+                    await asyncio.sleep(min(int(exc.retry_after) + 1, 60))
+        except BadRequest as exc:
+            # Ojo: Telegram devuelve códigos (USER_ALREADY_PARTICIPANT…) pero
+            # python-telegram-bot puede "prettificarlos"; se compara en minúsculas
+            # y contemplando ambas formas.
+            detalle = str(exc)
+            bajo = detalle.lower()
+            if "already_participant" in bajo or "already participant" in bajo:
+                # Ya entró por otra vía: no hay nada que aprobar.
+                ya_dentro += 1
+                _marcar(user_id, "approved")
+            elif "not enough rights" in bajo or "chat_admin_required" in bajo:
+                # Sin permiso de «invitar usuarios» no puedo aprobar ninguna.
+                abortado = detalle
+                break
+            else:
+                # Solicitud retirada o caducada: se aparta para no bloquear el lote.
+                caducadas += 1
+                _marcar(user_id, "stale")
+                logger.info(
+                    "Solicitud de %s en %s descartada: %s", user_id, chat.id, detalle
+                )
+        except Forbidden as exc:
+            # El bot ya no está en el grupo o perdió los permisos.
+            abortado = str(exc)
+            break
+        except TelegramError as exc:
+            fallos.append(name)
+            logger.warning(
+                "No pude %s la solicitud de %s en %s: %s", accion, user_id, chat.id, exc
+            )
+        else:
+            ok += 1
+            _marcar(user_id, estado)
+        await asyncio.sleep(JOIN_REQUEST_DELAY)
+        if indice % 25 == 0 and indice < len(rows):
+            try:
+                await progreso.edit_text(
+                    f"⏳ {accion.capitalize()}… <b>{indice}/{len(rows)}</b>",
+                    parse_mode=ParseMode.HTML,
+                )
+            except TelegramError:
+                pass
+
+    titulo = "✅ <b>Solicitudes aprobadas</b>" if approve else "👢 <b>Solicitudes rechazadas</b>"
+    lineas = [f"{titulo}: <b>{ok}</b>"]
+    if ya_dentro:
+        lineas.append(f"👤 Ya estaban dentro del grupo: <b>{ya_dentro}</b>")
+    if caducadas:
+        lineas.append(f"🗑️ Solicitudes retiradas o caducadas: <b>{caducadas}</b>")
+    if fallos:
+        muestra = ", ".join(fallos[:5]) + ("…" if len(fallos) > 5 else "")
+        lineas.append(f"⚠️ No se pudieron procesar: <b>{len(fallos)}</b> ({muestra})")
+    if abortado:
+        lineas.append(
+            "⛔ Me detuve: "
+            f"{html.escape(abortado)}\n<i>Revisa que el bot siga en el grupo y tenga "
+            "el permiso de <b>invitar usuarios</b>.</i>"
+        )
+    resumen = "\n".join(lineas)
+    try:
+        await progreso.edit_text(resumen, parse_mode=ParseMode.HTML)
+    except TelegramError:
+        await reply_html(msg, resumen)
+
+
+@admin_only
+async def cmd_accept_all(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """/aceptar_todas — acepta de una vez todas las solicitudes de unión pendientes."""
+    await _process_join_requests(update, context, approve=True)
+
+
+@admin_only
+async def cmd_decline_all(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """/rechazar_todas — rechaza de una vez todas las solicitudes de unión pendientes."""
+    await _process_join_requests(update, context, approve=False)
+
+
 def get_bot_config(key: str, default: str = "") -> str:
     row = db.fetchone("SELECT value FROM bot_config WHERE key = %s", (key,))
     if not row:
@@ -10120,6 +10327,9 @@ async def main() -> None:
         ChatMemberHandler(on_bot_added, ChatMemberHandler.MY_CHAT_MEMBER)
     )
 
+    # Solicitudes de unión: el bot las registra para poder aprobarlas en lote.
+    application.add_handler(ChatJoinRequestHandler(on_chat_join_request))
+
     # Reportes de testers: /feedback · /sugerir · /bug
     application.add_handler(
         CommandHandler(["feedback", "sugerir", "sugerencia", "bug"], cmd_feedback)
@@ -10236,6 +10446,16 @@ async def main() -> None:
         )
     )
 
+    # Solicitudes de unión (aceptar / rechazar todas de una vez)
+    application.add_handler(
+        CommandHandler(
+            ["aceptar_todas", "acceptall", "aprobar_todas"], cmd_accept_all
+        )
+    )
+    application.add_handler(
+        CommandHandler(["rechazar_todas", "declineall"], cmd_decline_all)
+    )
+
     # Canal de registros (logs)
     application.add_handler(
         CommandHandler(["registros", "logs", "logchannel"], cmd_logchannel)
@@ -10308,7 +10528,27 @@ async def main() -> None:
 
     await application.initialize()
     await application.start()
-    await application.updater.start_polling(drop_pending_updates=True)
+    # Sin allowed_updates Telegram no envía las solicitudes de unión
+    # (chat_join_request); al declararlas mantenemos todo lo que el bot ya
+    # recibía y sumamos las solicitudes de unión.
+    await application.updater.start_polling(
+        drop_pending_updates=True,
+        allowed_updates=[
+            "message",
+            "edited_message",
+            "channel_post",
+            "edited_channel_post",
+            "inline_query",
+            "chosen_inline_result",
+            "callback_query",
+            "shipping_query",
+            "pre_checkout_query",
+            "poll",
+            "poll_answer",
+            "my_chat_member",
+            "chat_join_request",
+        ],
+    )
     bot_state.bot = application.bot
     logger.info("Bot iniciado correctamente.")
     if SUDO_USERS or SUDO_USERNAMES:
