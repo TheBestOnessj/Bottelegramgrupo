@@ -539,6 +539,25 @@ class Database:
             )
             """
         )
+        # Solicitudes de unión al grupo (chat_join_request) pendientes de
+        # aprobar: el bot las registra para poder aceptarlas todas de una vez.
+        self.execute(
+            f"""
+            CREATE TABLE IF NOT EXISTS join_requests (
+                chat_id {int_type} NOT NULL,
+                user_id {int_type} NOT NULL,
+                user_name TEXT DEFAULT '',
+                username TEXT DEFAULT '',
+                requested_at {int_type} DEFAULT 0,
+                status TEXT DEFAULT 'pending',
+                PRIMARY KEY (chat_id, user_id)
+            )
+            """
+        )
+        self.execute(
+            "CREATE INDEX IF NOT EXISTS idx_join_requests_chat "
+            "ON join_requests (chat_id, status)"
+        )
         # Migración para BDs creadas antes de las reacciones de citas:
         # si la tabla quotes ya existía, faltan las columnas de votos.
         self.ensure_column("quotes", "react_laugh INTEGER DEFAULT 0")
