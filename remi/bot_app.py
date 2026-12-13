@@ -8636,13 +8636,14 @@ async def _process_join_requests(
             break
         await asyncio.sleep(JOIN_REQUEST_CHUNK_PAUSE)
 
-    titulo = (
-        "✅ <b>Solicitudes aprobadas</b>"
-        if approve
-        else "👢 <b>Solicitudes rechazadas</b>"
-    )
+    titulo = "aceptadas" if approve else "rechazadas"
     duracion = format_duration(timedelta(seconds=max(int(time.time() - inicio), 1)))
-    lineas = [f"{titulo}: <b>{ok}</b> <i>(en {duracion})</i>"]
+    # Primer y protagonista del mensaje: cuántas se aceptaron con éxito.
+    if ok == 1:
+        recuento = f"1 solicitud {'aceptada' if approve else 'rechazada'} con éxito"
+    else:
+        recuento = f"{ok} solicitudes {titulo} con éxito"
+    lineas = [f"✅ <b>{recuento}</b> <i>(en {duracion})</i>"]
     if ya_dentro:
         lineas.append(f"👤 Ya estaban dentro del grupo: <b>{ya_dentro}</b>")
     if caducadas:
@@ -8663,6 +8664,12 @@ async def _process_join_requests(
         )
     # Único mensaje de todo el lote (sin avisos intermedios: cero spam).
     await reply_html(msg, "\n".join(lineas))
+    # Y una línea al canal de registros con el resultado (uno por lote).
+    await log_event(
+        chat.id,
+        f"✅ Lote de solicitudes {titulo} con éxito: <b>{ok}</b> "
+        f"de <b>{total}</b> ({duracion}).",
+    )
     logger.info(
         "Lote de solicitudes en %s (%s): %s ok, %s ya dentro, %s caducadas, %s fallos",
         chat.id, verbo, ok, ya_dentro, caducadas, len(fallos),
