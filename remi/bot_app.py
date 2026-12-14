@@ -22,7 +22,7 @@ from functools import wraps
 from typing import Any, Dict, List, Optional, Tuple
 from aiohttp import web
 from telegram import ChatPermissions, InlineKeyboardButton, InlineKeyboardMarkup, Update
-from telegram.constants import ChatMemberStatus, ChatType, ParseMode
+from telegram.constants import ChatAction, ChatMemberStatus, ChatType, ParseMode
 from telegram.error import BadRequest, Forbidden, RetryAfter, TelegramError
 from telegram.ext import (
     Application,
@@ -62,6 +62,7 @@ from remi.config import (
     logger,
 )
 from remi.database import db
+from remi.ai import AIFailure, ask_ai, generate_image
 
 STATUS_UPDATE_FILTER = getattr(filters.StatusUpdate, "ALL", None) or filters.StatusUpdate
 
@@ -741,6 +742,18 @@ MODULES: Dict[str, Dict[str, Any]] = {
         ],
         "examples": "/casar @usuario\n/relacion\n/divorciar",
     },
+    "IA Gratis": {
+        "emoji": "🤖",
+        "status": "done",
+        "desc": "Una IA que se llama Remi: responde cuando la nombras en el chat, sabe qué hace cada comando del bot y además genera imágenes. Todo sin coste y sin configurar nada.",
+        "commands": [
+            ("Nombrar a Remi", "Escribe 'Remi' en el mensaje (o respóndele) y la IA contesta sola."),
+            ("/ia <pregunta>", "Pregunta directa a la IA (también sabe los comandos)."),
+            ("/imagen <descripción>", "Genera una imagen con IA a partir del texto."),
+            ("/chatbot on|off", "Admins: enciende/apaga las respuestas automáticas."),
+        ],
+        "examples": "oye Remi, ¿qué hace /banear?\n/ia ¿cómo pongo bienvenidas?\n/imagen un gato astronauta en la luna",
+    },
     "Desactivar": {
         "emoji": "🚫",
         "status": "done",
@@ -1161,7 +1174,7 @@ FUNCTION_PAGES: List[List[str]] = [
         "Limpiar BD", "Desarrolladores", "Feedback",
     ],
     [
-        "Diversión", "Parejas", "Verdad o Reto", "NSFW",
+        "Diversión", "Parejas", "Verdad o Reto", "NSFW", "IA Gratis",
     ],
 ]
 
@@ -1372,6 +1385,9 @@ _QUICK_SECTIONS: List[Tuple[str, List[Tuple[str, str]]]] = [
         ("kang", "GUARDA STICKERS."),
         ("pack", "TU PACK DE STICKERS."),
         ("traducir", "TRADUCE TEXTOS."),
+        ("ia", "PREGUNTA A LA IA."),
+        ("imagen", "IMAGEN CON IA."),
+        ("chatbot", "IA AUTOMÁTICA ON/OFF."),
         ("ranking", "CLASIFICACIÓN DEL GRUPO."),
         ("pareja", "LA PAREJA DEL DÍA."),
         ("casar", "PROPÓN MATRIMONIO."),
@@ -9751,13 +9767,46 @@ def _mar_counters(user_id: int) -> Tuple[int, int]:
 
 
 def _mar_bump(user_id: int, campo: str) -> None:
+    """Suma 1 a un contador de bodas/divorcios.
+
+    Mejor esfuerzo: NUNCA propaga errores (un contador no debe romper una boda
+    ni un divorcio) y repara la tabla si faltara en una BD antigua.
+    """
     if campo not in ("marriages", "divorces"):
         return
-    db.execute(
+    sql = (
         f"INSERT INTO marriage_counters (user_id, {campo}) VALUES (%s, 1) "
-        f"ON CONFLICT (user_id) DO UPDATE SET {campo} = {campo} + 1",
-        (user_id,),
+        f"ON CONFLICT (user_id) DO UPDATE SET {campo} = {campo} + 1"
     )
+    for intento in (1, 2):
+        try:
+            db.execute(sql, (user_id,))
+            return
+        except Exception as exc:  # noqa: BLE001 — los contadores jamás deben notarse
+            logger.warning(
+                "No pude sumar %s de %s (intento %s/2): %s",
+                campo,
+                user_id,
+                intento,
+                exc,
+            )
+            if intento == 1:
+                # Auto-reparación: en BDs antiguas puede faltar la tabla/columnas.
+                try:
+                    int_type = "BIGINT" if getattr(db, "use_pg", False) else "INTEGER"
+                    db.execute(
+                        "CREATE TABLE IF NOT EXISTS marriage_counters ("
+                        f"user_id {int_type} PRIMARY KEY, "
+                        "marriages INTEGER DEFAULT 0, divorces INTEGER DEFAULT 0)"
+                    )
+                    db.ensure_column(
+                        "marriage_counters", "marriages INTEGER DEFAULT 0"
+                    )
+                    db.ensure_column(
+                        "marriage_counters", "divorces INTEGER DEFAULT 0"
+                    )
+                except Exception as exc2:  # noqa: BLE001
+                    logger.warning("No pude reparar marriage_counters: %s", exc2)
 
 
 def _mar_proposal(proposer: int, target: int) -> Optional[Dict[str, Any]]:
@@ -9838,8 +9887,14 @@ def _mar_wedding_place(row: Dict[str, Any]) -> str:
 def _mar_divorce(a: int, b: int) -> None:
     x, y = _mar_pair(a, b)
     db.execute("DELETE FROM marriages WHERE user_a = %s AND user_b = %s", (x, y))
-    _mar_bump(x, "divorces")
-    _mar_bump(y, "divorces")
+    # Los contadores son opcionales: nunca deben tumbarse el divorcio.
+    for uid in (x, y):
+        try:
+            _mar_bump(uid, "divorces")
+        except Exception as exc:  # noqa: BLE001
+            logger.warning(
+                "No pude sumar el contador de divorcios de %s: %s", uid, exc
+            )
 
 
 async def _mar_wedding_gif(msg, caption: str = "") -> None:
@@ -9917,7 +9972,16 @@ async def cmd_casar(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         return
     mia = _mar_get(user.id)
     if mia:
-        otro = await _user_label(context.bot, _mar_partner(mia, user.id))
+        pareja_id = _mar_partner(mia, user.id)
+        if pareja_id == target_id:
+            # /casar con quien ya es tu pareja: se celebra, no se regaña.
+            await reply_html(
+                msg,
+                "💍 ¡Ya estáis casados! 💖 Usa <code>/relacion</code> para ver "
+                "vuestra tarjeta.",
+            )
+            return
+        otro = await _user_label(context.bot, pareja_id)
         await reply_html(
             msg,
             f"💍 Ya estás casado/a con {otro}. Usa <code>/divorciar</code> si es en serio 😅",
@@ -10207,12 +10271,32 @@ async def _marriage_button_flow(query, msg, user, accion, proposer, target, cont
 
         # ---- Aceptar ----
         # La monogamia se re-comprueba al momento de aceptar.
-        if _mar_get(proposer) or _mar_get(target):
+        mia = _mar_get(proposer)
+        suya = _mar_get(target)
+        if mia or suya:
+            # ¿Ya están casados ENTRE SÍ? (doble clic, /casar cruzado, propuesta
+            # vieja…) → se celebra en vez de dar un error falso.
+            ya_juntos = (mia and _mar_partner(mia, proposer) == target) or (
+                suya and _mar_partner(suya, target) == proposer
+            )
             if propuesta:
-                db.execute(
-                    "DELETE FROM marriage_proposals WHERE proposer = %s AND target = %s",
-                    (proposer, target),
+                try:
+                    db.execute(
+                        "DELETE FROM marriage_proposals WHERE proposer = %s AND target = %s",
+                        (proposer, target),
+                    )
+                except Exception:  # noqa: BLE001
+                    pass
+            if ya_juntos:
+                await query.answer("💍 ¡Ya estáis casados!")
+                a = await _user_label(bot, proposer)
+                b = await _user_label(bot, target)
+                await _nm_edit(
+                    query,
+                    f"💍 <b>¡Casados!</b> 💍\n\n{a} 💍 {b}\n"
+                    "<i>Vuestra boda ya estaba celebrada 💖</i>",
                 )
+                return
             await query.answer("💍 Alguno de los dos ya está casado/a.", show_alert=True)
             await _nm_edit(
                 query, "💔 No se pudo casar: alguno de los dos ya estaba casado/a."
@@ -10288,7 +10372,18 @@ async def _marriage_button_flow(query, msg, user, accion, proposer, target, cont
             await query.answer("⏳ Ya no están casados.", show_alert=True)
             return
         await query.answer("💔 Hecho")
-        _mar_divorce(proposer, target)
+        try:
+            _mar_divorce(proposer, target)
+        except Exception as exc:  # noqa: BLE001
+            logger.exception(
+                "No pude registrar el divorcio %s/%s: %s", proposer, target, exc
+            )
+            await _nm_edit(
+                query,
+                "💔 <b>No se pudo completar el divorcio</b>\n\n"
+                "<i>Hubo un error con la base de datos. Inténtalo de nuevo.</i>",
+            )
+            return
         a = await _user_label(bot, proposer)
         b = await _user_label(bot, target)
         await _nm_edit(
@@ -10307,6 +10402,298 @@ async def _marriage_button_flow(query, msg, user, accion, proposer, target, cont
         return
 
     await query.answer()
+
+
+# ================================ IA GRATUITA ================================
+# Preguntas e imágenes con IA sin coste (ver remi/ai.py). Funciona SIN
+# configurar nada; si se añaden claves gratuitas (GROQ/OPENROUTER) mejora.
+
+_IA_COOLDOWN = 12  # s entre preguntas por usuario
+_IMG_COOLDOWN = 45  # s entre imágenes por usuario
+IA_MAX_PROMPT = 2000
+_IA_CATALOGO_CACHE: Optional[str] = None
+
+
+def _ia_catalogo() -> str:
+    """Catálogo compacto de los comandos del bot: así la IA sabe qué hace cada uno."""
+    global _IA_CATALOGO_CACHE
+    if _IA_CATALOGO_CACHE is not None:
+        return _IA_CATALOGO_CACHE
+    lineas: List[str] = []
+    for nombre, mod in MODULES.items():
+        cmds = mod.get("commands") or []
+        if not cmds:
+            continue
+        resumen = "; ".join(f"{c} → {d}" for c, d in cmds[:8])
+        lineas.append(f"• {nombre}: {resumen}")
+    texto = "\n".join(lineas)
+    if len(texto) > 7000:
+        texto = texto[:7000] + "…"
+    _IA_CATALOGO_CACHE = texto
+    return texto
+
+
+def _ia_system() -> str:
+    """Personalidad de Remi + conocimiento de los comandos del bot."""
+    return (
+        "Eres Remi 🤖, la inteligencia artificial del bot de Telegram 'Remi'. "
+        "Personalidad: cercana, divertida y con respuestas CORTAS (máximo ~100 "
+        "palabras salvo que te pidan más), siempre en español. Conoces todos los "
+        "comandos del bot y explicas qué hace cada uno y cómo se usa; por ejemplo, "
+        "si te preguntan por /banear les cuentas para qué sirve y cómo se usa. "
+        "Si te preguntan algo que no sabes, lo dices sin inventar. No inventes "
+        "comandos que no estén en la lista.\n\n"
+        "COMANDOS DEL BOT:\n" + _ia_catalogo()
+    )
+
+
+IA_SYSTEM = ""  # (se usa _ia_system(); se mantiene por compatibilidad)
+_last_ia: Dict[int, float] = {}
+_last_img: Dict[int, float] = {}
+
+
+def _ia_chunks(texto: str, limite: int = 3900) -> List[str]:
+    """Parte un texto largo en mensajes que caben en Telegram (máx. 4096)."""
+    texto = (texto or "").strip()
+    if len(texto) <= limite:
+        return [texto]
+    partes: List[str] = []
+    actual = ""
+    for linea in texto.splitlines(keepends=True):
+        if len(actual) + len(linea) > limite and actual:
+            partes.append(actual)
+            actual = ""
+        if len(linea) > limite:
+            if actual:
+                partes.append(actual)
+                actual = ""
+            for i in range(0, len(linea), limite):
+                partes.append(linea[i : i + limite])
+            continue
+        actual += linea
+    if actual.strip():
+        partes.append(actual)
+    return partes or [texto[:limite]]
+
+
+async def _ia_action(msg, accion: str) -> None:
+    try:
+        await msg.chat.send_action(accion)
+    except TelegramError:
+        pass
+
+
+async def cmd_ia(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """/ia <pregunta> — responde la IA (gratis). También responde a un mensaje."""
+    msg = update.effective_message
+    chat = update.effective_chat
+    user = update.effective_user
+    if not msg or not chat or not user:
+        return
+    pregunta = " ".join(context.args or []).strip()
+    if not pregunta and msg.reply_to_message and msg.reply_to_message.text:
+        pregunta = msg.reply_to_message.text.strip()
+    if not pregunta:
+        await reply_html(
+            msg,
+            "🤖 Uso: <code>/ia tu pregunta</code>\n\n"
+            "<i>También puedes responder a un mensaje con /ia y te ayudo con él.</i>",
+        )
+        return
+    if len(pregunta) > IA_MAX_PROMPT:
+        await reply_html(
+            msg,
+            f"🤖 Pregunta demasiado larga: máximo <b>{IA_MAX_PROMPT}</b> caracteres.",
+        )
+        return
+    if (
+        time.time() - _last_ia.get(user.id, 0) < _IA_COOLDOWN
+        and not await is_user_admin(update, context)
+    ):
+        await msg.reply_text("⏳ Espera unos segundos antes de preguntar otra vez.")
+        return
+    _last_ia[user.id] = time.time()
+    await _ia_action(msg, ChatAction.TYPING)
+    try:
+        respuesta = await ask_ai(pregunta, system=_ia_system())
+    except Exception as exc:  # noqa: BLE001 — la IA nunca debe romper el chat
+        logger.warning("La IA no respondió en /ia: %s", exc)
+        await reply_html(
+            msg,
+            "🤖 La IA no está disponible ahora mismo. Inténtalo en un ratito 🙏",
+        )
+        return
+    for parte in _ia_chunks(respuesta or "(no supe qué responder)"):
+        await _ia_action(msg, ChatAction.TYPING)
+        await msg.reply_text(html.escape(parte), parse_mode=ParseMode.HTML)
+
+
+async def cmd_imagen(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """/imagen <descripción> — genera una imagen con IA (gratis)."""
+    msg = update.effective_message
+    chat = update.effective_chat
+    user = update.effective_user
+    if not msg or not chat or not user:
+        return
+    prompt = " ".join(context.args or []).strip()
+    if not prompt:
+        await reply_html(
+            msg,
+            "🎨 Uso: <code>/imagen descripción de la imagen</code>\n\n"
+            "<i>Ej: /imagen un gato astronauta en la luna, estilo anime</i>",
+        )
+        return
+    if len(prompt) > 800:
+        await reply_html(msg, "🎨 Descripción demasiado larga: máximo 800 caracteres.")
+        return
+    if (
+        time.time() - _last_img.get(user.id, 0) < _IMG_COOLDOWN
+        and not await is_user_admin(update, context)
+    ):
+        await msg.reply_text("⏳ Espera un poco antes de generar otra imagen.")
+        return
+    _last_img[user.id] = time.time()
+    await _ia_action(msg, ChatAction.UPLOAD_PHOTO)
+    try:
+        data = await generate_image(prompt)
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("No pude generar la imagen: %s", exc)
+        await reply_html(
+            msg,
+            "🎨 No pude generar la imagen ahora mismo. Inténtalo en un ratito 🙏",
+        )
+        return
+    foto = io.BytesIO(data)
+    foto.name = "ia.jpg"
+    try:
+        await msg.reply_photo(
+            photo=foto,
+            caption=f"🎨 <i>{html.escape(prompt[:300])}</i>",
+            parse_mode=ParseMode.HTML,
+        )
+    except TelegramError:
+        respaldo = io.BytesIO(data)
+        respaldo.name = "ia.jpg"
+        await msg.reply_photo(photo=respaldo)
+
+
+# ------------------------ IA automática (nombra a Remi) -----------------------
+# Cada vez que alguien escribe "Remi" en el chat (o le responde a un mensaje
+# del bot), la IA contesta como Remi. Activada por defecto; /chatbot on|off.
+
+REMI_AI_COOLDOWN = 15  # s entre respuestas automáticas por chat
+_ia_hist_max = 8
+_ia_historial: Dict[int, List[str]] = {}
+_last_remi: Dict[int, float] = {}
+
+
+def _ia_guardar_contexto(chat_id: int, linea: str) -> None:
+    """Guarda unas pocas líneas de contexto por chat (memoria breve de la IA)."""
+    pila = _ia_historial.setdefault(chat_id, [])
+    pila.append(linea[:300])
+    if len(pila) > _ia_hist_max:
+        del pila[: len(pila) - _ia_hist_max]
+    if len(_ia_historial) > 500:
+        for clave in list(_ia_historial)[:50]:
+            _ia_historial.pop(clave, None)
+
+
+def _es_mencion_remi(msg, bot) -> bool:
+    """¿Hablan de Remi? (nombre, @usuario del bot o respuesta a un mensaje suyo)."""
+    texto = msg.text or ""
+    norm = unicodedata.normalize("NFKD", texto.lower()).encode("ascii", "ignore").decode()
+    if re.search(r"\bremi\b", norm):
+        return True
+    username = (getattr(bot, "username", "") or "").lower()
+    if username and f"@{username}" in texto.lower():
+        return True
+    resp = msg.reply_to_message
+    if resp and resp.from_user and bot and resp.from_user.id == bot.id:
+        return True
+    return False
+
+
+def _remi_ai_activa(chat_id: int) -> bool:
+    """¿Está activa la IA automática en este chat? (por defecto, sí)."""
+    try:
+        valor = ensure_chat(chat_id).get("remi_ai")
+        return True if valor is None else as_bool(valor)
+    except Exception:  # noqa: BLE001
+        return True
+
+
+async def on_remi_mention(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """IA automática: cuando nombran a Remi (o le hablan), responde."""
+    msg = update.effective_message
+    chat = update.effective_chat
+    user = update.effective_user
+    if not msg or not chat or not user or not msg.text:
+        return
+    if getattr(user, "is_bot", False):
+        return
+    quien = user.first_name or user.username or "alguien"
+    if not _es_mencion_remi(msg, context.bot):
+        _ia_guardar_contexto(chat.id, f"{quien}: {msg.text}")
+        return
+    if not _remi_ai_activa(chat.id):
+        return
+    if (
+        time.time() - _last_remi.get(chat.id, 0) < REMI_AI_COOLDOWN
+        and not await is_user_admin(update, context)
+    ):
+        return
+    _last_remi[chat.id] = time.time()
+    contexto = "\n".join(_ia_historial.get(chat.id, []))
+    prompt = (
+        (f"Contexto reciente del chat:\n{contexto}\n\n" if contexto else "")
+        + f"Mensaje de {quien}: {msg.text}"
+    )
+    await _ia_action(msg, ChatAction.TYPING)
+    try:
+        respuesta = await ask_ai(prompt[:2600], system=_ia_system(), max_tokens=450)
+    except Exception as exc:  # noqa: BLE001
+        # La IA automática se calla si falla: no debe spamear errores.
+        logger.warning("IA automática (mención de Remi) falló: %s", exc)
+        return
+    _ia_guardar_contexto(chat.id, f"{quien}: {msg.text}")
+    _ia_guardar_contexto(chat.id, f"Remi: {respuesta[:200]}")
+    for parte in _ia_chunks(respuesta or "…"):
+        await _ia_action(msg, ChatAction.TYPING)
+        await msg.reply_text(html.escape(parte), parse_mode=ParseMode.HTML)
+
+
+async def cmd_chatbot(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """/chatbot on|off — enciende/apaga la IA automática del grupo."""
+    msg = update.effective_message
+    chat = update.effective_chat
+    user = update.effective_user
+    if not msg or not chat or not user:
+        return
+    arg = (context.args[0].lower() if context.args else "")
+    if arg not in ("on", "off", "si", "sí", "no", "1", "0", "activar", "desactivar"):
+        estado = "🟢 encendida" if _remi_ai_activa(chat.id) else "🔴 apagada"
+        await reply_html(
+            msg,
+            "🤖 <b>IA automática de Remi</b>\n"
+            f"Estado en este chat: {estado}\n\n"
+            "<code>/chatbot on</code> — Remi responde cuando lo nombran.\n"
+            "<code>/chatbot off</code> — se queda callado salvo /ia.",
+        )
+        return
+    if not await is_user_admin(update, context):
+        await msg.reply_text("⛔ Solo los administradores pueden cambiar esto.")
+        return
+    valor = 1 if arg in ("on", "si", "sí", "1", "activar") else 0
+    try:
+        set_chat_setting(chat.id, remi_ai=valor)
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("No pude guardar el ajuste remi_ai de %s: %s", chat.id, exc)
+        await msg.reply_text("⚠️ No pude guardar el ajuste. Inténtalo de nuevo.")
+        return
+    await reply_html(
+        msg,
+        "🤖 IA automática " + ("🟢 <b>encendida</b>." if valor else "🔴 <b>apagada</b>."),
+    )
 
 
 # -------------------------------- Limpiar BD --------------------------------
@@ -10622,6 +11009,11 @@ async def main() -> None:
 
     try:
         db.init_schema()
+        # Ajuste de la IA automática (1 = activa por defecto en todos los chats).
+        try:
+            db.ensure_column("chat_settings", "remi_ai INTEGER DEFAULT 1")
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("No pude preparar la columna remi_ai: %s", exc)
         logger.info(
             "Base de datos inicializada en %s",
             "Neon PostgreSQL" if USE_POSTGRES else "SQLite local",
@@ -10760,6 +11152,23 @@ async def main() -> None:
     )
     application.add_handler(
         CommandHandler(["relacion", "casados", "marryinfo"], cmd_relacion)
+    )
+    # IA gratis (texto e imágenes, ver remi/ai.py)
+    application.add_handler(
+        CommandHandler(["ia", "ai", "chatgpt", "preguntar", "ask"], cmd_ia)
+    )
+    application.add_handler(
+        CommandHandler(["imagen", "img", "foto", "dalle"], cmd_imagen)
+    )
+    application.add_handler(
+        CommandHandler(["chatbot", "remi_ia", "ia_auto"], cmd_chatbot)
+    )
+    # IA automática: responde cuando nombran a Remi. Va en su propio grupo (1)
+    # para convivir con los filtros de texto (solo se ejecuta 1 handler por
+    # grupo) y con block=False para no entretener al resto del bot.
+    application.add_handler(
+        MessageHandler(filters.TEXT & ~filters.COMMAND, on_remi_mention, block=False),
+        group=1,
     )
     application.add_handler(CommandHandler(["limpiar_bd", "cleandb"], cmd_clean_db))
     application.add_handler(
