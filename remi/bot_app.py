@@ -12099,18 +12099,18 @@ async def main() -> None:
     runner = await start_keepalive_server()
 
     try:
+        # No iniciar el bot si el esquema no quedó listo: hacerlo ocultaría el
+        # fallo y los comandos empezarían a fallar de forma intermitente.
         db.init_schema()
-        # Ajuste de la IA automática (1 = activa por defecto en todos los chats).
-        try:
-            db.ensure_column("chat_settings", "remi_ai INTEGER DEFAULT 1")
-        except Exception as exc:  # noqa: BLE001
-            logger.warning("No pude preparar la columna remi_ai: %s", exc)
         logger.info(
             "Base de datos inicializada en %s",
-            "Neon PostgreSQL" if USE_POSTGRES else "SQLite local",
+            "PostgreSQL" if USE_POSTGRES else "SQLite local",
         )
-    except Exception as exc:
-        logger.exception("Error inicializando la base de datos al arrancar: %s", exc)
+    except Exception:
+        logger.exception("No se pudo inicializar la base de datos; se cancela el arranque")
+        await runner.cleanup()
+        db.reset()
+        raise
     builder = Application.builder().token(TOKEN)
     # Los updates se procesan UNO A UNO por defecto: si un handler se entretiene
     # (subir el vídeo de bienvenida, renderizar una cita, llamar a la IA…), todos
@@ -12478,8 +12478,20 @@ async def main() -> None:
             except Exception:
                 logger.exception("Error en las tareas periódicas")
     finally:
-        await application.updater.stop()
-        await application.stop()
-        await application.shutdown()
-        await runner.cleanup()
+        try:
+            # Primero detener la entrada y el procesamiento de updates; así no
+            # quedan contadores nuevos en memoria después del último volcado.
+            await application.updater.stop()
+            await application.stop()
+        finally:
+            try:
+                flush_stats()
+                flush_command_usage()
+            except Exception:
+                logger.exception("No pude guardar todas las estadísticas al cerrar")
+            try:
+                await application.shutdown()
+            finally:
+                await runner.cleanup()
+                db.reset()
 

@@ -36,11 +36,14 @@ class Database:
                 self.sqlite_path, check_same_thread=False
             )
             self._sqlite.row_factory = sqlite3.Row
+            # WAL permite que lectores no bloqueen al escritor. NORMAL reduce
+            # escrituras de sincronización sin desactivar la durabilidad básica.
             try:
                 self._sqlite.execute("PRAGMA journal_mode=WAL")
+                self._sqlite.execute("PRAGMA synchronous=NORMAL")
                 self._sqlite.execute("PRAGMA busy_timeout=5000")
-            except Exception:  # noqa: BLE001
-                pass
+            except sqlite3.Error:
+                logger.exception("No pude aplicar los ajustes de SQLite")
         return self._sqlite
 
     def reset(self) -> None:
@@ -59,15 +62,48 @@ class Database:
             return sql
         return sql.replace("%s", "?")
 
-    def _with_retry(self, work):
+    def _rollback_after_error(self) -> None:
+        """Limpia una transacción fallida sin descartar una conexión sana."""
+        with self._lock:
+            if self._pg is not None and not self._pg.closed:
+                try:
+                    self._pg.rollback()
+                except Exception:
+                    self.reset()
+            if self._sqlite is not None and self._sqlite.in_transaction:
+                try:
+                    self._sqlite.rollback()
+                except sqlite3.Error:
+                    self.reset()
+
+    def _with_retry(self, work, *, retry_safe: bool = False):
+        """Ejecuta una operación protegida por lock.
+
+        Solo reintenta lecturas ante errores de conexión. Repetir escrituras
+        automáticamente puede duplicar una operación si la conexión se corta
+        después de que el servidor la confirmó pero antes de recibir la respuesta.
+        Los errores SQL normales revierten la transacción, pero conservan una
+        conexión sana para que el siguiente comando pueda continuar.
+        """
         for attempt in (1, 2):
             try:
                 with self._lock:
                     return work()
-            except Exception:
-                self.reset()
-                if attempt == 2:
+            except Exception as exc:
+                connection_error = isinstance(
+                    exc,
+                    (psycopg.OperationalError, psycopg.InterfaceError),
+                )
+                if connection_error:
+                    self.reset()
+                else:
+                    self._rollback_after_error()
+                if not (retry_safe and connection_error and attempt == 1):
                     raise
+                logger.warning(
+                    "Error de conexión durante una lectura; reintentando una vez: %s",
+                    exc,
+                )
         return None
 
     def execute(self, sql: str, params: Tuple[Any, ...] = ()) -> None:
@@ -103,7 +139,7 @@ class Database:
             row = cur.fetchone()
             return dict(row) if row else None
 
-        return self._with_retry(work)
+        return self._with_retry(work, retry_safe=True)
 
     def fetchall(
         self, sql: str, params: Tuple[Any, ...] = ()
@@ -122,7 +158,7 @@ class Database:
             rows = cur.fetchall()
             return [dict(r) for r in rows]
 
-        return self._with_retry(work)
+        return self._with_retry(work, retry_safe=True)
 
     def increment_warn(self, chat_id: int, user_id: int) -> int:
         """Incremento atómico del contador de advertencias."""
@@ -302,6 +338,8 @@ class Database:
             "saved_permissions TEXT DEFAULT ''",
             # Ranking del grupo: cada grupo decide si lo usa (1 = activo).
             "ranking_enabled INTEGER DEFAULT 1",
+            # IA automática por grupo (activa por defecto en instalaciones nuevas).
+            "remi_ai INTEGER DEFAULT 1",
         ):
             self.ensure_column("chat_settings", column)
 
@@ -321,13 +359,6 @@ class Database:
         # Bases creadas por versiones antiguas del bot: columnas que puedan
         # faltar (el título de los grupos se guarda para buscar por nombre).
         self.ensure_column("chat_settings", "title TEXT DEFAULT ''")
-        self.ensure_column("command_stats", "command TEXT DEFAULT ''")
-        self.ensure_column("command_stats", f"chat_id {int_type} DEFAULT 0")
-        self.ensure_column("command_stats", "uses INTEGER DEFAULT 0")
-        self.ensure_column("stats", f"chat_id {int_type} DEFAULT 0")
-        self.ensure_column("stats", f"user_id {int_type} DEFAULT 0")
-        self.ensure_column("stats", "messages INTEGER DEFAULT 0")
-
         # Verificaciones pendientes (captcha / canal obligatorio)
         self.execute(
             f"""
@@ -352,6 +383,14 @@ class Database:
             )
             """
         )
+        # Migraciones de esquemas antiguos: estas tablas ya deben existir.
+        self.ensure_column("stats", f"chat_id {int_type} DEFAULT 0")
+        self.ensure_column("stats", f"user_id {int_type} DEFAULT 0")
+        self.ensure_column("stats", "messages INTEGER DEFAULT 0")
+        self.execute(
+            "CREATE INDEX IF NOT EXISTS idx_stats_chat_messages "
+            "ON stats (chat_id, messages DESC)"
+        )
         # Actividad diaria: para el ranking por periodos (24h / 7d / 30d).
         self.execute(
             f"""
@@ -364,6 +403,10 @@ class Database:
                 PRIMARY KEY (chat_id, user_id, day)
             )
             """
+        )
+        self.execute(
+            "CREATE INDEX IF NOT EXISTS idx_activity_daily_chat_day "
+            "ON activity_daily (chat_id, day, user_id)"
         )
         # Federaciones: baneos compartidos entre varios grupos
         self.execute(
@@ -435,6 +478,13 @@ class Database:
                 PRIMARY KEY (command, chat_id)
             )
             """
+        )
+        self.ensure_column("command_stats", "command TEXT DEFAULT ''")
+        self.ensure_column("command_stats", f"chat_id {int_type} DEFAULT 0")
+        self.ensure_column("command_stats", "uses INTEGER DEFAULT 0")
+        self.execute(
+            "CREATE INDEX IF NOT EXISTS idx_command_stats_chat "
+            "ON command_stats (chat_id)"
         )
         self.execute(
             f"""
@@ -609,9 +659,21 @@ class Database:
         try:
             self.execute(f"ALTER TABLE {table} ADD COLUMN {column_def}")
             return True
-        except Exception as exc:  # la columna ya existe
-            logger.debug("Migración %s.%s: %s", table, col_name, exc)
-            return False
+        except Exception as exc:
+            # Solo se ignora el caso esperado de columna duplicada. Un error de
+            # conexión, tabla inexistente o SQL inválido debe detener el arranque
+            # en vez de dejar una base parcialmente migrada.
+            sqlstate = getattr(exc, "sqlstate", None)
+            message = str(exc).lower()
+            duplicate_column = (
+                sqlstate == "42701"
+                or "duplicate column name" in message
+                or "column already exists" in message
+            )
+            if duplicate_column:
+                logger.debug("Migración omitida: %s.%s ya existe", table, col_name)
+                return False
+            raise
 
 
 db = Database(DATABASE_URL)
