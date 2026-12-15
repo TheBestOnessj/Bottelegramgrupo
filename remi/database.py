@@ -577,6 +577,23 @@ class Database:
             "CREATE INDEX IF NOT EXISTS idx_join_requests_chat "
             "ON join_requests (chat_id, status)"
         )
+        # AFK (ausentes): quién está afk, desde cuándo, motivo y la «pantalla de
+        # ausencia» (sticker/GIF/foto) opcional.
+        self.execute(
+            f"""
+            CREATE TABLE IF NOT EXISTS afk (
+                chat_id {int_type} NOT NULL,
+                user_id {int_type} NOT NULL,
+                user_name TEXT DEFAULT '',
+                username TEXT DEFAULT '',
+                reason TEXT DEFAULT '',
+                media_file_id TEXT DEFAULT '',
+                media_kind TEXT DEFAULT '',
+                since {int_type} DEFAULT 0,
+                PRIMARY KEY (chat_id, user_id)
+            )
+            """
+        )
         # Migración para BDs creadas antes de las reacciones de citas:
         # si la tabla quotes ya existía, faltan las columnas de votos.
         self.ensure_column("quotes", "react_laugh INTEGER DEFAULT 0")

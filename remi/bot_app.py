@@ -1038,6 +1038,18 @@ MODULES: Dict[str, Dict[str, Any]] = {
         ],
         "examples": "/q\n/buscarcita\n/packcitas",
     },
+    "AFK": {
+        "emoji": "🌙",
+        "status": "done",
+        "desc": "Avisa de quién está ausente: al ponerse AFK se notifica en el chat y, al volver a escribir, se celebra su regreso con el tiempo que estuvo fuera. Si al ponerte AFK respondes a un sticker, GIF o foto, se usa como pantalla de ausencia.",
+        "commands": [
+            ("/afk", "Te marca como ausente."),
+            ("/afk <motivo>", "Te marca como ausente con un motivo."),
+            ("brb", "Atajo: te pone AFK sin comando (acepta motivo: brb comiendo)."),
+            ("Responder a sticker/GIF/foto", "Con /afk, ese archivo será tu pantalla de ausencia."),
+        ],
+        "examples": "/afk\n/afk vuelvo en 10\nbrb",
+    },
     "Reportes": {
         "emoji": "🚨",
         "status": "done",
@@ -1171,7 +1183,7 @@ FUNCTION_PAGES: List[List[str]] = [
         "Canal Obligatorio", "Solicitudes de Unión", "Federaciones", "Modo Nocturno",
     ],
     [
-        "Información", "Notas", "Filtros", "Idioma", "Traductor", "Citas",
+        "Información", "Notas", "Filtros", "Idioma", "Traductor", "Citas", "AFK",
         "Stickers", "Ranking", "Fuentes",
         "Limpiar BD", "Desarrolladores", "Feedback",
     ],
@@ -1328,6 +1340,10 @@ _QUICK_SECTIONS: List[Tuple[str, List[Tuple[str, str]]]] = [
         ("perdonar", "QUITA ADVERTENCIA."),
         ("advertencias", "VE EL CONTADOR."),
         ("limite_advertencias", "CAMBIA EL LÍMITE."),
+    ]),
+    ("🌙 AFK", [
+        ("afk", "TE MARCA COMO AUSENTE."),
+        ("brb", "ATAJO: MISMO QUE /afk."),
     ]),
     ("\U0001f5d1\ufe0f LIMPIEZA", [
         ("limpiar", "BORRA MENSAJES."),
@@ -8869,6 +8885,266 @@ async def on_bot_added(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
 
 
 # ==============================================================================
+# AFK (AUSENTES): /afk, atajo «brb» y avisos de vuelta
+# ==============================================================================
+#
+# · /afk  ·  /afk <motivo>  →  te marca como ausente y el bot lo avisa en el chat.
+# · «brb»  ·  «brb <motivo>»  →  mismo efecto sin escribir comando.
+# · Respondiendo a un sticker/GIF/foto/vídeo con /afk, ese archivo se usa como
+#   «pantalla de ausencia»: se enseña cuando alguien busca al ausente.
+# · Cuando el ausente vuelve a escribir en el grupo, el bot celebra su vuelta
+#   con el tiempo que estuvo fuera.
+
+AFK_PING_COOLDOWN = 45.0        # s entre avisos al buscar al mismo ausente
+_afk_ping_cd: Dict[Tuple[int, int], float] = {}
+
+
+def _afk_duracion(segundos: float) -> str:
+    """Duración legible en español: «2 d 5 h» · «1 h 23 min» · «40 s»."""
+    total = max(0, int(segundos))
+    partes: List[str] = []
+    for unidad, secs in (("d", 86400), ("h", 3600), ("min", 60)):
+        valor, total = divmod(total, secs)
+        if valor:
+            partes.append(f"{valor} {unidad}")
+    if total or not partes:
+        partes.append(f"{total} s")
+    return " ".join(partes[:2])
+
+
+def _afk_get(chat_id: int, user_id: int) -> Optional[Dict[str, Any]]:
+    fila = db.fetchone(
+        "SELECT * FROM afk WHERE chat_id = %s AND user_id = %s", (chat_id, user_id)
+    )
+    return dict(fila) if fila else None
+
+
+def _afk_guardar(
+    chat_id: int,
+    user_id: int,
+    nombre: str,
+    username: str,
+    motivo: str,
+    media_file_id: str,
+    media_kind: str,
+) -> None:
+    db.execute(
+        """
+        INSERT INTO afk (chat_id, user_id, user_name, username, reason,
+                         media_file_id, media_kind, since)
+        VALUES (%s, %s, %s, %s, %s, %s, %s, %s)
+        ON CONFLICT (chat_id, user_id) DO UPDATE SET
+            user_name = EXCLUDED.user_name,
+            username = EXCLUDED.username,
+            reason = EXCLUDED.reason,
+            media_file_id = EXCLUDED.media_file_id,
+            media_kind = EXCLUDED.media_kind,
+            since = EXCLUDED.since
+        """,
+        (chat_id, user_id, nombre, username, motivo, media_file_id, media_kind,
+         int(time.time())),
+    )
+
+
+def _afk_borrar(chat_id: int, user_id: int) -> None:
+    db.execute("DELETE FROM afk WHERE chat_id = %s AND user_id = %s", (chat_id, user_id))
+
+
+def _afk_lista(chat_id: int) -> List[Dict[str, Any]]:
+    filas = db.fetchall("SELECT * FROM afk WHERE chat_id = %s", (chat_id,))
+    return [dict(f) for f in filas]
+
+
+def _afk_media_de(msg) -> Tuple[str, str]:
+    """(file_id, tipo) del sticker/GIF/foto/vídeo al que se responde, o ("", "")."""
+    r = getattr(msg, "reply_to_message", None)
+    if not r:
+        return "", ""
+    if getattr(r, "sticker", None):
+        return r.sticker.file_id, "sticker"
+    if getattr(r, "animation", None):
+        return r.animation.file_id, "animation"
+    if getattr(r, "video", None):
+        return r.video.file_id, "video"
+    if getattr(r, "photo", None):
+        return r.photo[-1].file_id, "photo"
+    return "", ""
+
+
+def _afk_nombre(user) -> str:
+    return (
+        " ".join(p for p in (user.first_name, getattr(user, "last_name", "")) if p)
+        or user.username
+        or str(user.id)
+    )
+
+
+def _afk_texto(nombre: str, motivo: str) -> str:
+    lineas = [f"🌙 <b>{html.escape(nombre)}</b> ahora está <b>AFK</b> 💤"]
+    if motivo:
+        lineas.append(f"💬 <i>Motivo:</i> {html.escape(motivo)}")
+    lineas.append("📢 Aviso cuando vuelva.")
+    return "\n".join(lineas)
+
+
+async def _afk_enviar(msg, texto: str, media_file_id: str, media_kind: str) -> None:
+    """Manda el aviso; si hay «pantalla de ausencia», va con ella."""
+    enviado_texto = False
+    try:
+        if media_file_id and media_kind in ("photo", "animation", "video"):
+            enviar = {
+                "photo": msg.reply_photo,
+                "animation": msg.reply_animation,
+                "video": msg.reply_video,
+            }[media_kind]
+            await enviar(media_file_id, caption=texto, parse_mode=ParseMode.HTML)
+            return
+        await msg.reply_text(texto, parse_mode=ParseMode.HTML)
+        enviado_texto = True
+        if media_file_id and media_kind == "sticker":
+            await msg.reply_sticker(media_file_id)
+    except Exception as exc:  # noqa: BLE001 — el aviso de texto nunca se pierde
+        logger.warning("AFK: no pude enviar la pantalla de ausencia: %s", exc)
+        if not enviado_texto:
+            try:
+                await msg.reply_text(texto, parse_mode=ParseMode.HTML)
+            except Exception:  # noqa: BLE001
+                pass
+
+
+async def _afk_activar(msg, chat_id: int, user, nombre: str, motivo: str) -> None:
+    """Pone (o refresca) el AFK de alguien y lo anuncia en el chat."""
+    media_file_id, media_kind = _afk_media_de(msg)
+    existente = _afk_get(chat_id, user.id)
+    if existente:
+        # Ya estaba AFK: se actualiza motivo/pantalla SIN reiniciar el contador.
+        db.execute(
+            "UPDATE afk SET reason = %s, media_file_id = %s, media_kind = %s "
+            "WHERE chat_id = %s AND user_id = %s",
+            (motivo,
+             media_file_id or existente.get("media_file_id", ""),
+             media_kind or existente.get("media_kind", ""),
+             chat_id, user.id),
+        )
+        aviso = f"🌙 Sigues <b>AFK</b> 💤 — actualicé tus datos."
+        if motivo:
+            aviso += f"\n💬 <i>Motivo:</i> {html.escape(motivo)}"
+        await msg.reply_text(aviso, parse_mode=ParseMode.HTML)
+        return
+    _afk_guardar(chat_id, user.id, nombre, user.username or "", motivo,
+                 media_file_id, media_kind)
+    await _afk_enviar(msg, _afk_texto(nombre, motivo), media_file_id, media_kind)
+
+
+async def cmd_afk(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """/afk [motivo] — te marca como ausente (o /brb). Si respondes a un
+    sticker/GIF/foto, se usa como pantalla de ausencia."""
+    msg = update.effective_message
+    chat = update.effective_chat
+    user = update.effective_user
+    if not msg or not chat or not user:
+        return
+    if chat.type == ChatType.PRIVATE:
+        await msg.reply_text("⚠️ El AFK se usa <b>dentro del grupo</b>.",
+                            parse_mode=ParseMode.HTML)
+        return
+    if getattr(user, "is_bot", False):
+        return
+    motivo = " ".join(context.args or []).strip()[:180]
+    await _afk_activar(msg, chat.id, user, _afk_nombre(user), motivo)
+
+
+async def _afk_anunciar_vuelta(msg, chat_id: int, user_id: int,
+                               registro: Dict[str, Any]) -> None:
+    """Celebra la vuelta del ausente con el tiempo que estuvo fuera."""
+    nombre = registro.get("user_name") or str(user_id)
+    desde = int(registro.get("since") or 0)
+    dur = _afk_duracion(time.time() - desde) if desde else "un rato"
+    motivo = (registro.get("reason") or "").strip()
+    _afk_borrar(chat_id, user_id)
+    lineas = [f"🎉 <b>{html.escape(nombre)}</b> volvió del AFK"]
+    lineas.append(f"⏱️ Estuvo fuera <b>{dur}</b>")
+    if motivo:
+        lineas.append(f"💬 <i>Se fue por:</i> {html.escape(motivo)}")
+    try:
+        await msg.reply_text("\n".join(lineas), parse_mode=ParseMode.HTML)
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("AFK: no pude anunciar la vuelta: %s", exc)
+
+
+async def _afk_aviso_mencion(msg, chat_id: int) -> None:
+    """Si buscan a un ausente (respuesta o @mención), se recuerda con su
+    pantalla de ausencia."""
+    ausentes = {int(r["user_id"]): r for r in _afk_lista(chat_id)}
+    if not ausentes:
+        return
+    objetivos: Dict[int, Dict[str, Any]] = {}
+    r = getattr(msg, "reply_to_message", None)
+    if r and r.from_user and r.from_user.id in ausentes:
+        objetivos[r.from_user.id] = ausentes[r.from_user.id]
+    texto = (msg.text or msg.caption or "").lower()
+    for uid, reg in ausentes.items():
+        uname = (reg.get("username") or "").lstrip("@").lower()
+        if uname and f"@{uname}" in texto:
+            objetivos[uid] = reg
+    for ent in list(msg.entities or []) + list(msg.caption_entities or []):
+        mencionado = getattr(ent, "user", None)
+        if getattr(ent, "type", "") == "text_mention" and mencionado:
+            if mencionado.id in ausentes:
+                objetivos[mencionado.id] = ausentes[mencionado.id]
+    ahora = time.time()
+    for uid, reg in list(objetivos.items())[:2]:
+        clave = (chat_id, uid)
+        if ahora - _afk_ping_cd.get(clave, 0.0) < AFK_PING_COOLDOWN:
+            continue
+        _afk_ping_cd[clave] = ahora
+        nombre = reg.get("user_name") or str(uid)
+        desde = int(reg.get("since") or 0)
+        motivo = (reg.get("reason") or "").strip()
+        lineas = [f"💤 <b>{html.escape(nombre)}</b> está <b>AFK</b>"]
+        if desde:
+            lineas.append(f"⏱️ Desde hace <b>{_afk_duracion(ahora - desde)}</b>")
+        if motivo:
+            lineas.append(f"💬 <i>Motivo:</i> {html.escape(motivo)}")
+        await _afk_enviar(
+            msg, "\n".join(lineas),
+            reg.get("media_file_id") or "", reg.get("media_kind") or "",
+        )
+
+
+async def on_afk_message(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """AFK en piloto automático: atajo «brb», aviso de vuelta y avisos al
+    que busca a un ausente. Va en su propio grupo de handlers (2) para no
+    pisar a los filtros de texto ni a la IA."""
+    msg = update.effective_message
+    chat = update.effective_chat
+    user = update.effective_user
+    if not msg or not chat or not user or chat.type == ChatType.PRIVATE:
+        return
+    if getattr(user, "is_bot", False):
+        return
+    texto = (msg.text or "").strip()
+    # El comando /afk (o /brb) ya lo procesa su handler: aquí no se toca.
+    if texto.startswith("/"):
+        comando = texto.split()[0].split("@")[0].lstrip("/").lower()
+        if comando in ("afk", "brb", "ausente"):
+            return
+    # 1) Atajo «brb [motivo]»: mismo efecto que /afk sin escribir comando.
+    atajo = re.match(r"(?i)^brb\b[ \t:,-]*(.*)$", texto)
+    if atajo:
+        motivo = atajo.group(1).strip()[:180]
+        await _afk_activar(msg, chat.id, user, _afk_nombre(user), motivo)
+        return
+    # 2) ¿Escribe alguien que estaba AFK? Pues ya volvió.
+    registro = _afk_get(chat.id, user.id)
+    if registro:
+        await _afk_anunciar_vuelta(msg, chat.id, user.id, registro)
+        return
+    # 3) Alguien busca a un ausente (al responderle o mencionarlo).
+    await _afk_aviso_mencion(msg, chat.id)
+
+
+# ==============================================================================
 # SOLICITUDES DE UNIÓN (aprobarlas o rechazarlas todas de una vez)
 # ==============================================================================
 
@@ -11741,6 +12017,14 @@ async def main() -> None:
     )
     application.add_handler(
         CommandHandler(["iaestado", "iastatus", "ia_info"], cmd_iaestado)
+    )
+    # AFK: /afk [motivo], atajo «brb», pantalla de ausencia y avisos de vuelta.
+    application.add_handler(CommandHandler(["afk", "ausente", "brb"], cmd_afk))
+    application.add_handler(
+        MessageHandler(
+            filters.ALL & ~filters.StatusUpdate.ALL, on_afk_message, block=False
+        ),
+        group=2,
     )
     # IA automática: responde cuando nombran a Remi. Va en su propio grupo (1)
     # para convivir con los filtros de texto (solo se ejecuta 1 handler por
