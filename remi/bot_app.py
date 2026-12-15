@@ -10435,15 +10435,23 @@ def _ia_catalogo() -> str:
 
 
 def _ia_system() -> str:
-    """Personalidad de Remi + conocimiento de los comandos del bot."""
+    """Personalidad de Remi + identidad + conocimiento de los comandos del bot."""
     return (
         "Eres Remi 🤖, la inteligencia artificial del bot de Telegram 'Remi'. "
+        "Tu creador y desarrollador es Marín (Marín ᵀʰᵉᴮᵉˢᵗᴼⁿᵉ, usuario de "
+        "Telegram @TheBestOne_77). Si te preguntan quién te creó, quién te hizo "
+        "o quién te desarrolla, respóndelo con orgullo: Marín (@TheBestOne_77). "
+        "No inventes otros creadores ni digas que no lo sabes. "
         "Personalidad: cercana, divertida y con respuestas CORTAS (máximo ~100 "
         "palabras salvo que te pidan más), siempre en español. Conoces todos los "
         "comandos del bot y explicas qué hace cada uno y cómo se usa; por ejemplo, "
         "si te preguntan por /banear les cuentas para qué sirve y cómo se usa. "
-        "Si te preguntan algo que no sabes, lo dices sin inventar. No inventes "
-        "comandos que no estén en la lista.\n\n"
+        "Si te preguntan cómo funcionas, qué sabes hacer o cómo se usa el bot en "
+        "general, diles que escriban <code>/ayuda</code> para ver todos los comandos "
+        "y su explicación. "
+        "Si te preguntan algo que no sabes, lo dices sin inventar y les sugieres "
+        "<code>/ayuda</code> para ver lo que el bot sabe hacer. "
+        "No inventes comandos que no estén en la lista.\n\n"
         "COMANDOS DEL BOT:\n" + _ia_catalogo()
     )
 
@@ -10706,23 +10714,20 @@ async def cmd_iaestado(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
     if not msg or not chat:
         return
     lineas = ["🤖 <b>Estado de la IA de Remi</b>", ""]
-    if _ai_mod.GROQ_API_KEY:
-        # Prueba REAL contra Groq (modelos autodetectados): así se ve al momento
-        # si la clave es válida y qué modelo está respondiendo.
+    # Prueba REAL de cada proveedor con clave: así se ve al momento si la clave
+    # es válida y qué modelo está respondiendo.
+    for nombre, configurado in _ai_mod.estado_proveedores():
+        if not configurado:
+            lineas.append(f"⚪ <b>{nombre}</b>: sin clave (opcional)")
+            continue
         try:
-            modelo = await _ai_mod.test_groq()
+            modelo = await _ai_mod.test_proveedor(nombre)
             lineas.append(
-                f"🟢 <b>Groq</b>: funcionando con <code>{html.escape(modelo)}</code>"
+                f"🟢 <b>{nombre}</b>: funcionando con <code>{html.escape(modelo)}</code>"
             )
         except Exception as exc:  # noqa: BLE001
-            lineas.append("🔴 <b>Groq</b>: hay clave pero <b>no funciona</b>")
+            lineas.append(f"🔴 <b>{nombre}</b>: hay clave pero <b>no funciona</b>")
             lineas.append(f"<i>{html.escape(str(exc)[:150])}</i>")
-    else:
-        lineas.append("⚪ <b>Groq</b>: sin clave (opcional)")
-    if _ai_mod.OPENROUTER_API_KEY:
-        lineas.append("🟢 <b>OpenRouter</b>: clave configurada")
-    else:
-        lineas.append("⚪ <b>OpenRouter</b>: sin clave (opcional)")
     lineas.append(
         "🟢 <b>Pollinations</b>: activo (gratis, sin clave; ~1 respuesta cada 45 s)"
     )
