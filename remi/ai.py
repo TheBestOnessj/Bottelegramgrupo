@@ -132,8 +132,79 @@ class AIFailure(Exception):
     """Ningún proveedor de IA pudo responder."""
 
 
+# Finales de frase normales (no parecen un corte).
+_FINALES = (".", "!", "?", "…", ":", ";", '"', "'", ")", "]", "}", "`", "*", "%", "~", "—")
+
+# Palabras con las que NADIE termina una frase salvo que el texto se cortara.
+_PALABRAS_COLGANTES = frozenset(
+    """de del la el los las un una unos unas y o u e que fue es era son eran ser al
+    en con para por se su sus lo le les mi tu suyo más the an of and or was is were
+    to in for with that which as by from on it its at this these those a""".split()
+)
+
+
 def _clean(text: str) -> str:
     return (text or "").strip()
+
+
+def _extraer_texto(choice: dict) -> Tuple[str, bool]:
+    """(texto, truncado) de una opción de respuesta estilo OpenAI.
+
+    `truncado` es True cuando el modelo se cortó por límite de tokens
+    (finish_reason = "length"), es decir: la respuesta llegó a medias.
+    """
+    msg = choice.get("message") or {}
+    texto = msg.get("content")
+    if isinstance(texto, list):
+        texto = "".join(
+            (p.get("text") or "") if isinstance(p, dict) else str(p) for p in texto
+        )
+    texto = _clean(str(texto or ""))
+    if not texto:
+        # Algunos modelos de razonamiento dejan el texto en reasoning_content.
+        texto = _clean(str(msg.get("reasoning_content") or msg.get("reasoning") or ""))
+    finish = str(choice.get("finish_reason") or "").lower()
+    # Corte detectado: lo dice el proveedor ("length") o lo delata el texto
+    # mismo — se quedó a media frase colgando de una palabra de enlace.
+    colgando = (
+        bool(texto)
+        and not texto.endswith(_FINALES)
+        and texto.split()[-1].lower().strip("¿¡\"'«»") in _PALABRAS_COLGANTES
+    )
+    return texto, finish == "length" or colgando
+
+
+async def _chat_con_reintento(
+    session: aiohttp.ClientSession,
+    url: str,
+    api_key: str,
+    model: str,
+    prompt: str,
+    system: str,
+    max_tokens: int,
+) -> Tuple[str, bool]:
+    """Pide la respuesta y, si llegó cortada, repite con mucho más margen.
+
+    Los modelos de razonamiento (Gemini 2.5/3.x, gpt-oss, deepseek-r1…) se
+    gastan parte del presupuesto «pensando»; con un límite bajo la respuesta
+    visible se corta a media frase. Aquí se reintenta con ×4 de tokens.
+    """
+    texto, truncado = await _chat_completion(
+        session, url, api_key, model, prompt, system, max_tokens
+    )
+    if texto and truncado:
+        mas = min(6000, max(1500, max_tokens * 4))
+        if mas > max_tokens:
+            logger.info("Respuesta cortada en %s; reintento con %s tokens", model, mas)
+            try:
+                texto2, _ = await _chat_completion(
+                    session, url, api_key, model, prompt, system, mas
+                )
+                if texto2 and len(texto2) > len(texto):
+                    texto, truncado = texto2, False
+            except Exception as exc:  # noqa: BLE001 — se queda con lo que haya
+                logger.debug("Reintento con más tokens falló: %s", exc)
+    return texto, truncado
 
 
 def con_clave() -> bool:
@@ -154,8 +225,8 @@ async def _chat_completion(
     prompt: str,
     system: str,
     max_tokens: int,
-) -> str:
-    """Llamada estilo OpenAI (la entienden Gemini, Cerebras, OpenRouter, Groq…)."""
+) -> Tuple[str, bool]:
+    """Llamada estilo OpenAI → (texto, truncado_por_límite_de_tokens)."""
     headers = {"Content-Type": "application/json"}
     if api_key:
         headers["Authorization"] = f"Bearer {api_key}"
@@ -177,7 +248,7 @@ async def _chat_completion(
     choices = data.get("choices") or []
     if not choices:
         raise AIFailure(f"{url.split('/')[2]} devolvió una respuesta vacía")
-    return _clean((choices[0].get("message") or {}).get("content", ""))
+    return _extraer_texto(choices[0])
 
 
 async def _modelos_prov(
@@ -233,7 +304,7 @@ async def _ask_proveedor(
     fallos: List[str] = []
     for modelo in modelos[:5]:
         try:
-            texto = await _chat_completion(
+            texto, _truncado = await _chat_con_reintento(
                 session, prov["url"], prov["key"], modelo, prompt, system, max_tokens
             )
             if texto:
@@ -262,13 +333,15 @@ async def test_proveedor(nombre: str) -> str:
 async def _ask_pollinations(
     session: aiohttp.ClientSession, prompt: str, system: str, max_tokens: int
 ) -> str:
-    modelos = ["mistral", "deepseek", "openai-large", "searchgpt"]
+    # Modelos gratuitos actuales de Pollinations (el catálogo cambia con el tiempo:
+    # los antiguos «mistral»/«deepseek» ya devuelven 404/402).
+    modelos = ["openai-fast", "openai", "gpt-oss", "openai-large", "searchgpt"]
     fallos: List[str] = []
     # 1) Endpoint OpenAI-compatible con modelos VÁLIDOS (el alias por defecto
     #    de Pollinations está roto a fecha de hoy).
     for modelo in modelos:
         try:
-            texto = await _chat_completion(
+            texto, _truncado = await _chat_con_reintento(
                 session,
                 "https://text.pollinations.ai/openai",
                 "",
@@ -300,7 +373,7 @@ async def _ask_pollinations(
     raise AIFailure(" | ".join(fallos)[:400] or "pollinations.ai sin respuesta")
 
 
-async def ask_ai(prompt: str, system: str = "", max_tokens: int = 800) -> str:
+async def ask_ai(prompt: str, system: str = "", max_tokens: int = 1500) -> str:
     """Pregunta a la IA. Lanza AIFailure si ningún proveedor responde."""
     prompt = _clean(prompt)
     if not prompt:

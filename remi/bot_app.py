@@ -10755,7 +10755,9 @@ def _limpiar_coletilla_ia(texto: str) -> str:
         cambiado = False
         for pat in _COLETILLAS_IA:
             nuevo = pat.sub("", t).strip()
-            if nuevo != t:
+            # Solo se recortan coletillas CORTAS: si el patrón se comería una
+            # parte grande de la respuesta, se deja como está.
+            if nuevo != t and len(t) - len(nuevo) <= 160:
                 t = nuevo.rstrip(" \t\n…-–—•").strip()
                 cambiado = True
                 if not t:
@@ -10829,7 +10831,7 @@ async def cmd_ia(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     await _ia_action(msg, ChatAction.TYPING)
     try:
         respuesta = _limpiar_coletilla_ia(
-            await ask_ai(pregunta, system=_ia_system())
+            await ask_ai(pregunta, system=_ia_system(), max_tokens=1500)
         )
     except Exception as exc:  # noqa: BLE001 — la IA nunca debe romper el chat
         logger.warning("La IA no respondió en /ia: %s", exc)
@@ -10966,7 +10968,7 @@ async def on_remi_mention(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
     await _ia_action(msg, ChatAction.TYPING)
     try:
         respuesta = _limpiar_coletilla_ia(
-            await ask_ai(prompt[:2600], system=_ia_system(), max_tokens=450)
+            await ask_ai(prompt[:2600], system=_ia_system(), max_tokens=1500)
         )
     except Exception as exc:  # noqa: BLE001
         # La IA automática se calla si falla: no debe spamear errores.
