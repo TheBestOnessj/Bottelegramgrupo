@@ -9173,6 +9173,10 @@ JOIN_REQUEST_CLEAN_DAYS = 30     # días que se guardan las solicitudes ya resue
 # Lote en curso por chat (evita dos /aceptar_todas a la vez), su progreso para
 # /solicitudes y contadores para agrupar los avisos al canal de registros.
 _join_batches: Dict[int, Any] = {}
+# Reserva síncrona antes del primer await: concurrent_updates(24) permite que
+# dos administradores (o dos comandos seguidos) intenten iniciar el mismo lote.
+# Un set evita la ventana de carrera sin mantener locks por chat en memoria.
+_join_batch_starting: set[int] = set()
 _join_progress: Dict[int, Dict[str, int]] = {}
 _join_log_state: Dict[int, Dict[str, int]] = {}
 
@@ -9504,7 +9508,9 @@ async def _process_join_requests(
                 and revisadas < por_lote
             ):
                 await _aviso_progreso(ack, gerundio, revisadas, por_lote)
-            await asyncio.sleep(pausa)
+            # No hace falta esperar después de la última solicitud del lote.
+            if revisadas < por_lote:
+                await asyncio.sleep(pausa)
     except Exception as exc:  # noqa: BLE001 — el resumen se manda SIEMPRE
         error_lote = str(exc) or type(exc).__name__
         logger.exception("Lote de solicitudes de %s interrumpido: %s", chat.id, exc)
@@ -9598,6 +9604,17 @@ async def _start_join_batch(
         )
         return None
 
+    # IMPORTANTE: esta reserva ocurre ANTES del primer await. Con 24 updates
+    # concurrentes, comprobar solo _join_batches no basta: dos ejecuciones
+    # podrían pasar la comprobación mientras ambas esperan a la base de datos.
+    if chat.id in _join_batch_starting:
+        await reply_html(
+            msg,
+            "⏳ Ya estoy preparando un lote de solicitudes en este grupo. "
+            "Espera un momento y consulta <code>/solicitudes</code>.",
+        )
+        return None
+
     tarea = _join_batches.get(chat.id)
     if tarea is not None and not tarea.done():
         await reply_html(
@@ -9607,80 +9624,85 @@ async def _start_join_batch(
         )
         return None
 
-    # Las solicitudes ya resueltas se guardan un tiempo por si acaso y luego se
-    # limpian. Las consultas a la BD van por un hilo aparte: son llamadas de red
-    # y, si se hacen desde el event loop, retrasan todo lo demás.
-    await asyncio.to_thread(
-        db.execute,
-        "DELETE FROM join_requests WHERE status != 'pending' AND requested_at < %s",
-        (int(time.time()) - JOIN_REQUEST_CLEAN_DAYS * 24 * 3600,),
-    )
-    rows = await asyncio.to_thread(
-        db.fetchall,
-        "SELECT user_id, user_name FROM join_requests "
-        "WHERE chat_id = %s AND status = 'pending' ORDER BY requested_at DESC",
-        (chat.id,),
-    )
-    if not rows:
-        await reply_html(
-            msg,
-            "ℹ️ No hay solicitudes de unión pendientes en este grupo.\n\n"
-            "<i>El bot registra las solicitudes que llegan mientras está activo; "
-            "las que lleguen ahora podrás aprobarlas todas con "
-            "<code>/aceptar_todas</code>.</i>",
-        )
-        return None
-
-    # Antes de lanzar el lote: sin el permiso «Invitar usuarios mediante
-    # enlaces» Telegram rechaza TODAS las aprobaciones, así se avisa ya mismo
-    # con la solución en lugar de fallar 332 veces y dar un resumen inútil.
-    aviso = await _falta_permiso_invitar(context.bot, chat.id)
-    if aviso:
-        await reply_html(msg, aviso)
-        return None
-
-    # Se avisa AL MOMENTO de que el lote empieza (ese mismo aviso se actualiza
-    # con el progreso y al final pasa a ser el resumen): antes no se decía nada
-    # hasta el final y parecía que el bot se había colgado. Va con prioridad para
-    # no esperar la cola de envíos del grupo (bienvenidas, vídeos, IA…).
-    ack = None
-    texto_ack = (
-        "⏳ <b>Procesando las solicitudes de unión…</b>\n"
-        f"<i>Empiezo ya mismo ({len(rows)} registros, las más recientes "
-        "primero). Te aviso aquí mismo con el resumen.</i>"
-    )
+    _join_batch_starting.add(chat.id)
     try:
-        ack = await context.bot.send_message(
-            chat_id=msg.chat_id,
-            text=texto_ack,
-            parse_mode=ParseMode.HTML,
-            reply_parameters=ReplyParameters(
-                message_id=msg.message_id, allow_sending_without_reply=True
-            ),
-            rate_limit_args="urgente",
+        # Las solicitudes ya resueltas se guardan un tiempo por si acaso y luego
+        # se limpian. Las consultas a la BD van por un hilo aparte para no bloquear
+        # el event loop ni retrasar otros comandos.
+        await asyncio.to_thread(
+            db.execute,
+            "DELETE FROM join_requests WHERE status != 'pending' AND requested_at < %s",
+            (int(time.time()) - JOIN_REQUEST_CLEAN_DAYS * 24 * 3600,),
         )
-    except Exception:  # noqa: BLE001 — el lote no depende del aviso
+        rows = await asyncio.to_thread(
+            db.fetchall,
+            "SELECT user_id, user_name FROM join_requests "
+            "WHERE chat_id = %s AND status = 'pending' ORDER BY requested_at DESC",
+            (chat.id,),
+        )
+        if not rows:
+            await reply_html(
+                msg,
+                "ℹ️ No hay solicitudes de unión pendientes en este grupo.\n\n"
+                "<i>El bot registra las solicitudes que llegan mientras está activo; "
+                "las que lleguen ahora podrás aprobarlas todas con "
+                "<code>/aceptar_todas</code>.</i>",
+            )
+            return None
+
+        # Antes de lanzar el lote: sin el permiso «Invitar usuarios mediante
+        # enlaces» Telegram rechaza TODAS las aprobaciones, así se avisa ya mismo.
+        aviso = await _falta_permiso_invitar(context.bot, chat.id)
+        if aviso:
+            await reply_html(msg, aviso)
+            return None
+
+        # Un único aviso se actualiza con el progreso y luego con el resumen.
+        ack = None
+        texto_ack = (
+            "⏳ <b>Procesando las solicitudes de unión…</b>\n"
+            f"<i>Empiezo ya mismo ({len(rows)} registros, las más recientes "
+            "primero). Te aviso aquí mismo con el resumen.</i>"
+        )
         try:
-            ack = await msg.reply_text(texto_ack, parse_mode=ParseMode.HTML)
-        except Exception:  # noqa: BLE001
-            ack = None
-    progreso = _join_progress.setdefault(chat.id, {"total": len(rows), "hechas": 0})
-    progreso["total"] = len(rows)
-    progreso["hechas"] = 0
-    tarea = asyncio.create_task(
-        _process_join_requests(chat, context.bot, rows, approve, msg, ack=ack)
-    )
-    _join_batches[chat.id] = tarea
+            ack = await context.bot.send_message(
+                chat_id=msg.chat_id,
+                text=texto_ack,
+                parse_mode=ParseMode.HTML,
+                reply_parameters=ReplyParameters(
+                    message_id=msg.message_id, allow_sending_without_reply=True
+                ),
+                rate_limit_args="urgente",
+            )
+        except Exception:  # noqa: BLE001 — el lote no depende del aviso
+            try:
+                ack = await msg.reply_text(texto_ack, parse_mode=ParseMode.HTML)
+            except Exception:  # noqa: BLE001
+                ack = None
 
-    def _limpiar(t: Any, cid: int = chat.id) -> None:
-        if _join_batches.get(cid) is t:
-            _join_batches.pop(cid, None)
-        _join_progress.pop(cid, None)
-        if not t.cancelled() and t.exception() is not None:
-            logger.error("El lote de solicitudes de %s falló: %s", cid, t.exception())
+        progreso = _join_progress.setdefault(
+            chat.id, {"total": len(rows), "hechas": 0}
+        )
+        progreso["total"] = len(rows)
+        progreso["hechas"] = 0
+        tarea = asyncio.create_task(
+            _process_join_requests(chat, context.bot, rows, approve, msg, ack=ack)
+        )
+        _join_batches[chat.id] = tarea
 
-    tarea.add_done_callback(_limpiar)
-    return tarea
+        def _limpiar(t: Any, cid: int = chat.id) -> None:
+            if _join_batches.get(cid) is t:
+                _join_batches.pop(cid, None)
+            _join_progress.pop(cid, None)
+            if not t.cancelled() and t.exception() is not None:
+                logger.error("El lote de solicitudes de %s falló: %s", cid, t.exception())
+
+        tarea.add_done_callback(_limpiar)
+        return tarea
+    finally:
+        # Se libera después de registrar la tarea o de abandonar por cualquier
+        # motivo; así nunca queda el grupo bloqueado tras un error de Telegram/BD.
+        _join_batch_starting.discard(chat.id)
 
 
 async def cmd_join_requests(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
