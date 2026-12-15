@@ -502,12 +502,12 @@ def render_quote_image(
 
     M = 30                 # margen para sombra/cola
     PAD = 26               # relleno del bocadillo
-    AV = 112               # diámetro del avatar
-    GAP = 26               # hueco avatar ↔ bocadillo
-    SIZE_NAME = 32
-    SIZE_TEXT = 30
-    LINE_H = 40
-    SIZE_SMALL = 25
+    AV = 118               # diámetro del avatar (abajo a la izquierda)
+    AV_GAP = 18            # hueco entre el texto y el avatar
+    SIZE_NAME = 34
+    SIZE_TEXT = 32
+    LINE_H = 44
+    SIZE_SMALL = 26
 
     probe = Image.new("RGB", (8, 8))
     pdraw = ImageDraw.Draw(probe)
@@ -518,7 +518,7 @@ def render_quote_image(
     # Ancho OBJETIVO del texto; si el contenido es más ancho (nombre largo,
     # palabra suelta…), la imagen se agranda y al final se reescala entera a
     # `width_max` — así nunca se recorta nada por la derecha.
-    max_text_w = 340
+    max_text_w = 360
     hard_max_w = 500
     lines = _wrap_tokens(pdraw, segments, max_text_w, SIZE_TEXT)
 
@@ -550,7 +550,7 @@ def render_quote_image(
         snippet = f"{reply_media_icon} {snippet}".strip()
         snippet = snippet[:80] + ("…" if len(snippet) > 80 else "")
         reply_w = max(
-            _w(reply_name or "", 24),
+            _w(reply_name or "", 26),
             pdraw.textlength(snippet, font=fuente_tail) if snippet else 0,
         ) + 36
         content_w = max(content_w, reply_w)
@@ -583,8 +583,8 @@ def render_quote_image(
             if len(label) <= 2:
                 break
 
-    b_x0 = M + AV // 2 + 6          # el avatar pisa el borde izquierdo del bocadillo
-    tx = M + AV + 20                # el texto empieza SIEMPRE a la derecha del avatar
+    b_x0 = M                        # el texto ocupa todo el ancho del bocadillo
+    tx = M + PAD
     b_x1 = tx + inner_w + PAD
     # El lienzo cubre SIEMPRE todo lo dibujado (nada se recorta por la derecha).
     W = int(
@@ -600,10 +600,10 @@ def render_quote_image(
     y_cursor = PAD
     if forward_label:
         y_cursor += SIZE_SMALL + 12
-    header_h = 46
+    header_h = 50
     y_cursor += header_h
     if reply_name or reply_text:
-        y_cursor += 70 + 12  # alto de la caja de respuesta + separación
+        y_cursor += 74 + 12  # alto de la caja de respuesta + separación
     body_h = max(1, len(lines)) * LINE_H
     y_cursor += body_h
     media_h = 0
@@ -618,6 +618,8 @@ def render_quote_image(
             y_cursor += media_h + 16
         except Exception:  # noqa: BLE001
             media_bytes = None
+    # El avatar va SIEMPRE abajo a la izquierda, debajo del texto citado.
+    y_cursor += AV_GAP + AV
     bubble_h = y_cursor + PAD
     H = int(bubble_h + 2 * M)
     bubble_y0 = M
@@ -627,7 +629,7 @@ def render_quote_image(
     img = Image.new("RGBA", (W, H), (0, 0, 0, 0))
     layer = Image.new("RGBA", (W, H), (0, 0, 0, 0))
     ldrw = ImageDraw.Draw(layer)
-    fill = _rgba(_mix((38, 34, 52), accent, 0.12))
+    fill = _rgba(_mix((24, 21, 34), accent, 0.10))
     ldrw.rounded_rectangle(
         (b_x0, bubble_y0, b_x1, bubble_y1), 30, fill=fill,
         outline=_rgba(_mix((255, 255, 255), accent, 0.35), 46), width=2,
@@ -641,8 +643,8 @@ def render_quote_image(
     img = Image.alpha_composite(img, layer)
     draw = ImageDraw.Draw(img)
 
-    # --- avatar ---
-    av_x, av_y = M, bubble_y0 + (bubble_h - AV) // 2
+    # --- avatar: esquina inferior izquierda, debajo del texto ---
+    av_x, av_y = tx, bubble_y1 - PAD - AV
     ring = Image.new("RGBA", (AV + 8, AV + 8), (0, 0, 0, 0))
     rdraw = ImageDraw.Draw(ring)
     rdraw.ellipse((0, 0, AV + 7, AV + 7), fill=_rgba(accent))
@@ -686,18 +688,18 @@ def render_quote_image(
     y += header_h
 
     if reply_name or reply_text:
-        pill_y0, pill_y1 = y, y + 70
+        pill_y0, pill_y1 = y, y + 74
         draw.rounded_rectangle(
             (tx, pill_y0, b_x1 - PAD, pill_y1), 12, fill=_rgba(PILL_BG)
         )
         draw.rectangle((tx, pill_y0 + 8, tx + 6, pill_y1 - 8), fill=_rgba(accent))
         draw.text(
             (tx + 18, pill_y0 + 8), (reply_name or "")[:40],
-            font=_font("bold", 24), fill=_rgba(accent),
+            font=_font("bold", 26), fill=_rgba(accent),
         )
         snippet = f"{reply_media_icon} {(reply_text or '').strip()}".strip().replace("\n", " ")
         if snippet:
-            snip_font = _font("med", 23)
+            snip_font = _font("med", 25)
             while snippet and draw.textlength(snippet, font=snip_font) > (b_x1 - PAD - tx - 24):
                 snippet = snippet[:-2] + "…"
                 if len(snippet) <= 2:

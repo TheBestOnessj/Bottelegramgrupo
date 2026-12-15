@@ -1028,7 +1028,7 @@ MODULES: Dict[str, Dict[str, Any]] = {
     "Citas": {
         "emoji": "💬",
         "status": "done",
-        "desc": "Convierte cualquier mensaje en un sticker tipo cita estilo quot.ly: bocadillo con avatar, nombre en color, texto con negrita/cursiva/código, la cita del mensaje al que responde, etiqueta de reenvío y la foto o sticker del mensaje. Cada cita trae los emojis 😂😭😡 con un voto por persona (cambiar de emoji mueve el voto), se publica en respuesta a un mensaje, y todas las citas quedan guardadas en el grupo: en un pack de citas descargable y en un explorador paginado.",
+        "desc": "Convierte cualquier mensaje en un sticker de cita: la foto y el nombre de quien habla, su texto tal cual (con negrita, cursiva, código y emojis) y la foto o sticker del mensaje. Cada cita se puede votar con 😂😭😡 (un voto por persona) y todas quedan guardadas en el grupo: pack de citas descargable y explorador paginado.",
         "commands": [
             ("/q", "Responde a un mensaje y el bot lo convierte en sticker de cita."),
             ("/q [texto]", "Crea una cita con tu propio texto."),
@@ -8895,9 +8895,28 @@ JOIN_REQUESTS_HELP = (
     "• <code>/rechazar_todas</code> — rechaza de una vez todas las pendientes.\n\n"
     "ℹ️ <code>/solicitudes</code> abre esta tarjeta (la puede ver cualquiera; los "
     "admins además ven cuántas quedan y el estado del lote).\n\n"
+    "🔑 <b>Requisito:</b> el bot debe ser administrador con el permiso "
+    "<b>«Invitar usuarios mediante enlaces»</b>; si no lo tiene, Telegram no "
+    "deja aprobar solicitudes.\n\n"
     "<i>El bot registra cada solicitud de unión que llega mientras está activo. "
     "Los comandos las resuelven todas en lote y <b>no avisan hasta terminar</b>: "
     "un único mensaje con el resumen, para no llenar el grupo de spam.</i>"
+)
+
+# Avisos cuando al bot le falta el permiso para resolver solicitudes.
+_SIN_PERMISO_SOLUCION = (
+    "🔑 <b>No puedo aprobar solicitudes</b> porque me falta el permiso "
+    "<b>«Invitar usuarios mediante enlaces»</b> en este grupo.\n\n"
+    "👉 Solución: abre <i>Administradores → este bot → Invitar usuarios mediante "
+    "enlaces</i> y actívalo. Después repite <code>/aceptar_todas</code>.\n"
+    "ℹ️ Las solicitudes quedan <b>guardadas y pendientes</b>: no se pierde ninguna."
+)
+_SIN_ADMIN_SOLUCION = (
+    "🔑 <b>No puedo aprobar solicitudes</b> porque no soy administrador del grupo.\n\n"
+    "👉 Solución: añádeme como administrador con el permiso "
+    "<b>«Invitar usuarios mediante enlaces»</b>. Después repite "
+    "<code>/aceptar_todas</code>.\n"
+    "ℹ️ Las solicitudes quedan <b>guardadas y pendientes</b>: no se pierde ninguna."
 )
 
 
@@ -8946,6 +8965,28 @@ async def on_chat_join_request(update: Update, context: ContextTypes.DEFAULT_TYP
             f"🚪 <b>{acumuladas} solicitud{plural} de unión</b> pendiente{plural}. "
             "Apruébalas todas con <code>/aceptar_todas</code>.",
         )
+
+
+async def _falta_permiso_invitar(bot, chat_id: int) -> str:
+    """¿Puede el bot aprobar solicitudes? Si no, devuelve el aviso con la solución.
+
+    Telegram solo deja aprobar/rechazar solicitudes de unión si el bot es
+    administrador con el permiso «Invitar usuarios mediante enlaces». Si algo
+    falla al comprobarlo se devuelve "" (se deja pasar y ya avisará el lote).
+    """
+    try:
+        miembro = await bot.get_chat_member(chat_id, bot.id)
+        estado = getattr(miembro, "status", "")
+    except Exception as exc:  # noqa: BLE001 — la comprobación nunca bloquea
+        bajo = str(exc).lower()
+        if "admin" in bajo or "not enough rights" in bajo:
+            return _SIN_ADMIN_SOLUCION
+        return ""
+    if estado in ("creator", "administrator"):
+        if estado == "administrator" and getattr(miembro, "can_invite_users", None) is False:
+            return _SIN_PERMISO_SOLUCION
+        return ""
+    return _SIN_ADMIN_SOLUCION
 
 
 async def _apply_join_request(bot, chat_id: int, user_id: int, approve: bool) -> str:
@@ -9071,17 +9112,20 @@ async def _process_join_requests(
         logger.exception("Lote de solicitudes de %s interrumpido: %s", chat.id, exc)
 
     icono = "✅" if approve else "👢"
-    # Mensaje CORTO: cuántas se aceptaron y, solo si algo falló, cuántas no.
+    # Resumen del lote en un solo mensaje: cuántas se resolvieron, cuántas no
+    # y (si faltó el permiso) cómo arreglarlo.
     lineas = [
         f"{icono} Se {'aceptaron' if approve else 'rechazaron'} {ok} solicitudes de unión"
     ]
     procesadas = ok + ya_dentro + caducadas + len(fallos)
     otros = len(fallos) + caducadas + max(0, total - procesadas)
     if otros:
-        linea_fallo = f"⚠️ No se pudieron {'aceptar' if approve else 'rechazar'} {otros}"
-        if abortado:
-            linea_fallo += " (sin permiso de invitar usuarios)"
-        lineas.append(linea_fallo)
+        lineas.append(
+            f"⚠️ No se pudieron {'aceptar' if approve else 'rechazar'} {otros}"
+        )
+    if abortado:
+        lineas.append(_SIN_PERMISO_SOLUCION)
+        lineas.append(f"<i>Detalle de Telegram: {html.escape(abortado)}</i>")
     # Único mensaje de todo el lote y con reintentos/respaldo: llegar al chat SÍ o SÍ.
     await safe_reply_html(msg, "\n".join(lineas), chat=chat, bot=bot)
     logger.info(
@@ -9132,6 +9176,14 @@ async def _start_join_batch(
             "las que lleguen ahora podrás aprobarlas todas con "
             "<code>/aceptar_todas</code>.</i>",
         )
+        return None
+
+    # Antes de lanzar el lote: sin el permiso «Invitar usuarios mediante
+    # enlaces» Telegram rechaza TODAS las aprobaciones, así se avisa ya mismo
+    # con la solución en lugar de fallar 332 veces y dar un resumen inútil.
+    aviso = await _falta_permiso_invitar(context.bot, chat.id)
+    if aviso:
+        await reply_html(msg, aviso)
         return None
 
     # Cero mensajes hasta terminar: el lote corre en segundo plano y solo se
