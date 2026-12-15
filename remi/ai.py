@@ -2,11 +2,16 @@
 
 Cadena de proveedores (se usa el primero que funcione):
 
-1. Si en el entorno hay claves gratuitas, se usan primero (más estables):
-   - ``GROQ_API_KEY``  -> Groq (https://console.groq.com) con Llama 3.3 70B.
-   - ``OPENROUTER_API_KEY`` -> OpenRouter con modelos ``:free``.
+1. Si hay claves gratuitas configuradas, se usan primero (más estables):
+   - Groq (https://console.groq.com) con Llama 3.3 70B.
+   - OpenRouter con modelos ``:free``.
+   Las claves se leen de las variables de entorno GROQ_API_KEY /
+   OPENROUTER_API_KEY, o de los archivos locales ``groq_key.txt`` /
+   ``openrouter_key.txt`` (al lado de bot.py y añadidos a .gitignore).
+   ⚠️  NUNCA escribas una clave dentro del código: el repositorio es público
+   y cualquiera podría usar tu cuota.
 2. Si no hay claves, se usa **Pollinations.ai**: gratis, sin clave y sin
-   registro (texto con modelo tipo GPT e imágenes).
+   registro (texto tipo GPT e imágenes).
 
 Con esto el bot tiene IA funcionando sin gastar nada: basta con no configurar
 ninguna clave, o con añadir una (gratis) si se quiere más calidad.
@@ -22,14 +27,46 @@ import aiohttp
 
 logger = logging.getLogger("remi")
 
-# Claves gratuitas opcionales (si están vacías, manda Pollinations).
-GROQ_API_KEY = os.getenv("GROQ_API_KEY", "").strip()
-OPENROUTER_API_KEY = os.getenv("OPENROUTER_API_KEY", "").strip()
+TIMEOUT = aiohttp.ClientTimeout(total=50)
 
-GROQ_MODEL = "llama-3.3-70b-versatile"
+
+def _load_key(env_name: str, file_name: str) -> str:
+    """Clave desde variable de entorno o desde un archivo local al lado de bot.py.
+
+    En el archivo se ignoran líneas vacías, comentarios (#) y el texto de
+    ejemplo (PEGA_AQUI...), para que sirva de plantilla.
+    """
+    valor = (os.environ.get(env_name) or "").strip()
+    if valor:
+        return valor
+    raiz = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    for ruta in (os.path.join(raiz, file_name), file_name):
+        try:
+            with open(ruta, "r", encoding="utf-8") as fh:
+                lineas = fh.readlines()
+        except OSError:
+            continue
+        for linea in lineas:
+            linea = linea.strip()
+            if not linea or linea.startswith("#"):
+                continue
+            if "pega_aqui" in linea.lower() or "tu_clave" in linea.lower():
+                continue
+            return linea
+    return ""
+
+
+# Claves gratuitas opcionales (si están vacías, manda Pollinations).
+GROQ_API_KEY = _load_key("GROQ_API_KEY", "groq_key.txt")
+OPENROUTER_API_KEY = _load_key("OPENROUTER_API_KEY", "openrouter_key.txt")
+
+GROQ_MODELS = ["llama-3.3-70b-versatile", "llama-3.1-8b-instant"]
 OPENROUTER_MODEL = "meta-llama/llama-3.3-70b-instruct:free"
 
-TIMEOUT = aiohttp.ClientTimeout(total=50)
+if GROQ_API_KEY:
+    logger.info("IA: clave de Groq cargada ✓")
+if OPENROUTER_API_KEY:
+    logger.info("IA: clave de OpenRouter cargada ✓")
 
 
 class AIFailure(Exception):
@@ -120,21 +157,22 @@ async def ask_ai(prompt: str, system: str = "", max_tokens: int = 800) -> str:
     async with aiohttp.ClientSession() as session:
         # 1) Claves gratuitas configuradas (si las hay).
         if GROQ_API_KEY:
-            try:
-                texto = await _chat_completion(
-                    session,
-                    "https://api.groq.com/openai/v1/chat/completions",
-                    GROQ_API_KEY,
-                    GROQ_MODEL,
-                    prompt,
-                    system,
-                    max_tokens,
-                )
-                if texto:
-                    return texto
-            except Exception as exc:  # noqa: BLE001
-                fallos.append(f"groq: {exc}")
-                logger.warning("Groq falló: %s", exc)
+            for modelo in GROQ_MODELS:
+                try:
+                    texto = await _chat_completion(
+                        session,
+                        "https://api.groq.com/openai/v1/chat/completions",
+                        GROQ_API_KEY,
+                        modelo,
+                        prompt,
+                        system,
+                        max_tokens,
+                    )
+                    if texto:
+                        return texto
+                except Exception as exc:  # noqa: BLE001
+                    fallos.append(f"groq/{modelo}: {exc}")
+                    logger.warning("Groq (%s) falló: %s", modelo, exc)
         if OPENROUTER_API_KEY:
             try:
                 texto = await _chat_completion(

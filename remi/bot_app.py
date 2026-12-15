@@ -751,6 +751,7 @@ MODULES: Dict[str, Dict[str, Any]] = {
             ("/ia <pregunta>", "Pregunta directa a la IA (también sabe los comandos)."),
             ("/imagen <descripción>", "Genera una imagen con IA a partir del texto."),
             ("/chatbot on|off", "Admins: enciende/apaga las respuestas automáticas."),
+            ("/iaestado", "Comprueba qué IA está configurada y si responde."),
         ],
         "examples": "oye Remi, ¿qué hace /banear?\n/ia ¿cómo pongo bienvenidas?\n/imagen un gato astronauta en la luna",
     },
@@ -10696,6 +10697,50 @@ async def cmd_chatbot(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
     )
 
 
+async def cmd_iaestado(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """/iaestado — qué proveedor de IA hay configurado y si responde (prueba real)."""
+    from remi import ai as _ai_mod
+
+    msg = update.effective_message
+    chat = update.effective_chat
+    if not msg or not chat:
+        return
+    lineas = ["🤖 <b>Estado de la IA de Remi</b>", ""]
+    if _ai_mod.GROQ_API_KEY:
+        # Prueba REAL contra Groq: así se detectan claves inválidas o caducadas.
+        try:
+            async with aiohttp.ClientSession() as session:
+                await _ai_mod._chat_completion(
+                    session,
+                    "https://api.groq.com/openai/v1/chat/completions",
+                    _ai_mod.GROQ_API_KEY,
+                    _ai_mod.GROQ_MODELS[0],
+                    "responde solo: ok",
+                    "",
+                    5,
+                )
+            lineas.append("🟢 <b>Groq</b>: clave configurada y funcionando")
+        except Exception as exc:  # noqa: BLE001
+            lineas.append("🔴 <b>Groq</b>: hay clave pero <b>no funciona</b>")
+            lineas.append(f"<i>{html.escape(str(exc)[:150])}</i>")
+    else:
+        lineas.append("⚪ <b>Groq</b>: sin clave (opcional)")
+    if _ai_mod.OPENROUTER_API_KEY:
+        lineas.append("🟢 <b>OpenRouter</b>: clave configurada")
+    else:
+        lineas.append("⚪ <b>OpenRouter</b>: sin clave (opcional)")
+    lineas.append("🟢 <b>Pollinations</b>: activo siempre (gratis, sin clave)")
+    lineas.append("")
+    try:
+        respuesta = await _ai_mod.ask_ai(
+            "responde solo con la palabra: ok", max_tokens=8
+        )
+        lineas.append(f"✅ <b>La IA responde</b>: {html.escape((respuesta or '')[:40])}")
+    except Exception as exc:  # noqa: BLE001
+        lineas.append("❌ <b>La IA no responde</b>: " + html.escape(str(exc)[:150]))
+    await reply_html(msg, "\n".join(lineas))
+
+
 # -------------------------------- Limpiar BD --------------------------------
 
 CLEAN_DB_TABLES: Dict[str, str] = {
@@ -11162,6 +11207,9 @@ async def main() -> None:
     )
     application.add_handler(
         CommandHandler(["chatbot", "remi_ia", "ia_auto"], cmd_chatbot)
+    )
+    application.add_handler(
+        CommandHandler(["iaestado", "iastatus", "ia_info"], cmd_iaestado)
     )
     # IA automática: responde cuando nombran a Remi. Va en su propio grupo (1)
     # para convivir con los filtros de texto (solo se ejecuta 1 handler por
