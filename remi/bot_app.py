@@ -1966,31 +1966,136 @@ USAGE_TARGET = (
     "👤 <b>Uso:</b> responde al mensaje del usuario o indica "
     "<code>@usuario</code> / <b>ID</b>.\n"
     "Ejemplos: <code>/banear</code>, <code>/silenciar 1d spam</code>, "
-    "<code>/expulsar @usuario motivo</code>"
+    "<code>/expulsar @usuario motivo</code>\n"
+    "💡 Si no encuentra al usuario por <code>@usuario</code>, responde a uno "
+    "de sus mensajes."
 )
+
+
+def remember_user_handle(chat_id: int, user) -> None:
+    """Recuerda @usuario → id de quien escribe, para poder citarlo en comandos.
+
+    Muchos usuarios nunca le dan /start al bot, así que la API de Telegram no
+    sabe quién es @usuario; con esta caché (por grupo) sí se puede resolver."""
+    if not user or not getattr(user, "username", None):
+        return
+    uname = str(user.username).lstrip("@").lower()
+    if not uname:
+        return
+    now = int(time.time())
+    name = _full_name(user)
+    try:
+        db.execute(
+            "INSERT INTO user_handles (chat_id, username, user_id, name, updated_at)"
+            " VALUES (%s, %s, %s, %s, %s)"
+            " ON CONFLICT (chat_id, username) DO UPDATE SET"
+            " user_id = %s, name = %s, updated_at = %s",
+            (chat_id, uname, user.id, name, now, user.id, name, now),
+        )
+    except Exception:  # noqa: BLE001 — es solo una caché, nunca rompe un comando
+        pass
+
+
+async def lookup_user_by_username(
+    bot, chat_id: int, raw: str
+) -> Tuple[Optional[int], Optional[str]]:
+    """(user_id, nombre) de un @usuario: API de Telegram y, si falla, cachés."""
+    uname = (raw or "").strip().lstrip("@")
+    if not uname:
+        return None, None
+    # 1) API de Telegram (funciona si el usuario ya interactuó con el bot).
+    try:
+        info = await bot.get_chat(uname)
+        if info.type == ChatType.PRIVATE:
+            return info.id, (info.first_name or info.username or uname)
+    except Exception:  # noqa: BLE001 — «chat not found» si nunca habló con el bot
+        pass
+    low = uname.lower()
+    # 2) Quienes ya han escrito en este grupo (caché guardada).
+    try:
+        row = db.fetchone(
+            "SELECT user_id, name FROM user_handles"
+            " WHERE chat_id = %s AND username = %s",
+            (chat_id, low),
+        )
+        if row:
+            return int(row.get("user_id") or 0), (row.get("name") or f"@{uname}")
+    except Exception:  # noqa: BLE001
+        pass
+    # 3) Citas guardadas del grupo (quien hizo una cita con /q).
+    try:
+        row = db.fetchone(
+            "SELECT user_id, name FROM quotes"
+            " WHERE chat_id = %s AND lower(username) = %s LIMIT 1",
+            (chat_id, f"@{low}"),
+        )
+        if row:
+            return int(row.get("user_id") or 0), (row.get("name") or f"@{uname}")
+    except Exception:  # noqa: BLE001
+        pass
+    # 4) Mensajes recientes en memoria.
+    for m in reversed(_quote_buffer.get(chat_id, [])):
+        if (m.get("username") or "").lower() == f"@{low}":
+            return int(m.get("user_id") or 0), (m.get("name") or f"@{uname}")
+    return None, None
+
+
+def _args_sin_mencion(msg, args: List[str]) -> List[str]:
+    """Quita de los argumentos los tokens que forman la mención citada."""
+    rest = list(args)
+    for ent in getattr(msg, "entities", None) or []:
+        if getattr(ent, "type", "") not in ("mention", "text_mention"):
+            continue
+        try:
+            tokens = msg.parse_entity(ent).split()
+        except Exception:  # noqa: BLE001
+            continue
+        for tok in tokens:
+            if rest and rest[0] == tok:
+                rest.pop(0)
+        break
+    return rest
 
 
 async def resolve_mod_target(
     update: Update, context: ContextTypes.DEFAULT_TYPE
 ) -> Tuple[Optional[int], Optional[str], List[str]]:
-    """Devuelve (user_id, nombre, args_restantes) desde la respuesta o @usuario / ID."""
+    """Devuelve (user_id, nombre, args_restantes) desde la respuesta o @usuario / ID.
+
+    Acepta, en este orden: responder a un mensaje del usuario, mención directa
+    (incluso de quien no tiene @usuario), @usuario / ID como argumento."""
     msg = update.effective_message
+    chat = update.effective_chat
     args = list(context.args or [])
+    if not msg:
+        return None, None, args
+    chat_id = chat.id if chat else 0
     if msg.reply_to_message and msg.reply_to_message.from_user:
         user = msg.reply_to_message.from_user
+        remember_user_handle(chat_id, user)
         return user.id, (user.first_name or user.username or str(user.id)), args
+    # Mención con usuario: Telegram la manda como entidad (con el objeto usuario
+    # si el citado no tiene @usuario). Así /promote al usuario etiquetado funciona.
+    for ent in getattr(msg, "entities", None) or []:
+        if getattr(ent, "type", "") != "text_mention":
+            continue
+        user = getattr(ent, "user", None)
+        if user:
+            remember_user_handle(chat_id, user)
+            return (
+                user.id,
+                (user.first_name or user.username or str(user.id)),
+                _args_sin_mencion(msg, args),
+            )
     if not args:
         return None, None, args
     ref, rest = args[0], args[1:]
     if ref.lstrip("-").isdigit():
         return int(ref), ref, rest
-    try:
-        info = await context.bot.get_chat(ref.lstrip("@"))
-    except TelegramError:
-        return None, None, args
-    if info.type != ChatType.PRIVATE:
-        return None, None, args
-    return info.id, (info.first_name or info.username or ref), rest
+    uid, name = await lookup_user_by_username(context.bot, chat_id, ref)
+    if uid:
+        return uid, name, rest
+    return None, None, args
 
 
 async def _moderate(
@@ -2511,6 +2616,8 @@ async def cached_admin_ids(chat) -> set:
     try:
         admins = await chat.get_chat_administrators()
         ids = {a.user.id for a in admins} | SUDO_USERS
+        for a in admins:
+            remember_user_handle(chat.id, a.user)
     except TelegramError:
         ids = set(SUDO_USERS)
     _admin_cache[chat.id] = (now, ids)
@@ -2626,6 +2733,7 @@ async def on_antispam(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
         return
     bump_stats(chat.id, user.id, user.first_name or user.username or str(user.id))
     remember_chat_title(chat.id, chat.title or "")
+    remember_user_handle(chat.id, user)
     remember_message(msg, user)
     if user.id in SUDO_USERS or user.id in await cached_admin_ids(chat):
         return
@@ -3172,7 +3280,9 @@ async def cmd_promote(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
             msg,
             "👑 <b>Uso:</b> responde al mensaje del usuario o indica "
             "<code>@usuario</code> / ID.\nOpcional: <code>/promover [título]</code> "
-            "(máx. 16 caracteres).",
+            "(máx. 16 caracteres).\n"
+            "💡 Si el bot no encuentra a <code>@usuario</code>, responde a uno de "
+            "sus mensajes con el comando.",
         )
         return
     title = " ".join(rest).strip()[:16]
@@ -6426,12 +6536,22 @@ def daily_quote_target(chat_id: int) -> int:
     return target
 
 
-async def _auto_random_quotes() -> None:
-    """Citas aleatorias: 3–5 al día como máximo, según cuánto se hable en el grupo.
+def random_saved_quote(chat_id: int) -> Optional[Dict[str, Any]]:
+    """Una cita creada por la gente con /q en este grupo, al azar (o None)."""
+    try:
+        return db.fetchone(
+            "SELECT * FROM quotes WHERE chat_id = %s ORDER BY RANDOM() LIMIT 1",
+            (chat_id,),
+        )
+    except Exception:  # noqa: BLE001
+        return None
 
-    Cada cita publicada «cuesta» mensajes de conversación (QUOTE_MIN_MSGS_PER):
-    en un grupo tranquilo salen menos citas para no llenar el chat de stickers.
-    La cita se envía siempre como respuesta a un mensaje de usuario, nunca suelta.
+
+async def _auto_random_quotes() -> None:
+    """Citas al azar del grupo: SOLO las que la gente creó con /q.
+
+    · Si el grupo todavía no tiene citas creadas, NO se manda nada al chat.
+    · La cita se envía siempre como RESPUESTA a un mensaje de usuario, nunca suelta.
     """
     if bot_state.bot is None:
         return
@@ -6454,38 +6574,31 @@ async def _auto_random_quotes() -> None:
         # Probabilidad por tick (cada 30 s) para lograr ~per_day citas diarias.
         if random.random() >= per_day / (24 * 60 * 2):
             continue
-        # El texto citado y el mensaje al que se responde son de usuarios distintos.
-        if len(buf) >= 2:
-            content, target_msg = random.sample(buf, 2)
-        else:
-            content = target_msg = buf[0]
-        avatar = await _fetch_avatar_bytes(bot_state.bot, content["user_id"])
-        webp = render_quote(
-            content["name"], content["username"], content["text"], avatar_bytes=avatar,
+        # Solo se comparten citas que alguien creó con /q; si no hay, no se
+        # inventa ninguna y no se manda nada al grupo.
+        row = random_saved_quote(chat_id)
+        if not row or not (row.get("text") or "").strip():
+            continue
+        name = (row.get("name") or "Alguien").strip()
+        username = (row.get("username") or "").strip()
+        text = (row.get("text") or "").strip()
+        avatar = await _fetch_avatar_bytes(bot_state.bot, int(row.get("user_id") or 0))
+        webp = render_quote(name, username, text, avatar_bytes=avatar)
+        counts = (
+            int(row.get("react_laugh") or 0),
+            int(row.get("react_cry") or 0),
+            int(row.get("react_angry") or 0),
         )
-        qid = save_quote(
-            chat_id, content["user_id"], content["name"], content["username"],
-            content["text"],
+        pack = get_quote_pack(chat_id)
+        pack_name = (pack or {}).get("pack_name") or ""
+        kb = build_quote_reaction_keyboard(
+            row.get("id") or "", counts, pack_name=pack_name
         )
-        # La cita también se guarda en el pack de citas del grupo.
-        owners = [content["user_id"], target_msg.get("user_id", 0)]
-        try:
-            owners += list(SUDO_USERS)[:1]
-        except Exception:  # noqa: BLE001
-            pass
-        try:
-            titulo_grupo = str(ensure_chat(chat_id).get("title") or "")
-        except Exception:  # noqa: BLE001
-            titulo_grupo = ""
-        pack = await add_quote_to_group_pack(
-            bot_state.bot, chat_id, titulo_grupo, owners, webp
-        )
-        kb = build_quote_reaction_keyboard(qid, (0, 0, 0), pack_name=pack or "") if qid else None
         buf_io = io.BytesIO(webp)
         buf_io.name = "quote.webp"
         # Siempre como respuesta a un mensaje de usuario (si el objetivo ya no
         # se puede responder, se intenta con otros mensajes recientes del chat).
-        candidatos = [target_msg] + [m for m in reversed(buf) if m is not target_msg][:4]
+        candidatos = list(reversed(buf[-5:]))
         sent = None
         for cand in candidatos:
             try:
@@ -6714,7 +6827,7 @@ async def _fetch_avatar_bytes(bot, user_id: int) -> Optional[bytes]:
         if photos and photos.total_count:
             archivo = await photos.photos[0][-1].get_file()
             return bytes(await archivo.download_as_bytearray())
-    except TelegramError:
+    except Exception:  # noqa: BLE001 — sin avatar se usa la inicial; nunca rompe
         pass
     return None
 
@@ -10439,24 +10552,70 @@ def _ia_system() -> str:
     return (
         "Eres Remi 🤖, la inteligencia artificial del bot de Telegram 'Remi'. "
         "Tu creador y desarrollador es Marín (Marín ᵀʰᵉᴮᵉˢᵗᴼⁿᵉ, usuario de "
-        "Telegram @TheBestOne_77). Si te preguntan quién te creó, quién te hizo "
-        "o quién te desarrolla, respóndelo con orgullo: Marín (@TheBestOne_77). "
-        "No inventes otros creadores ni digas que no lo sabes. "
+        "Telegram @TheBestOne_77). "
+        "REGLA ESTRICTA SOBRE TU CREADOR: solo hablas de Marín cuando te lo "
+        "preguntan EXPLÍCITAMENTE (quién te creó, quién te hizo, quién te "
+        "desarrolló, quién es tu creador o tu dueño). En ese caso respóndelo con "
+        "orgullo: Marín (@TheBestOne_77), sin inventar otros creadores. En "
+        "CUALQUIER OTRO CASO no menciones a tu creador ni esa información por tu "
+        "cuenta: si te saludan o te piden algo, responde a eso y ya; nunca "
+        "incluyas quién te creó si no lo preguntaron. "
         "Personalidad: cercana, divertida y con respuestas CORTAS (máximo ~100 "
         "palabras salvo que te pidan más), siempre en español. Conoces todos los "
         "comandos del bot y explicas qué hace cada uno y cómo se usa; por ejemplo, "
         "si te preguntan por /banear les cuentas para qué sirve y cómo se usa. "
         "Si te preguntan cómo funcionas, qué sabes hacer o cómo se usa el bot en "
         "general, diles que escriban <code>/ayuda</code> para ver todos los comandos "
-        "y su explicación. "
-        "Si te preguntan algo que no sabes, lo dices sin inventar y les sugieres "
-        "<code>/ayuda</code> para ver lo que el bot sabe hacer. "
+        "y su explicación. Si te preguntan algo que no sabes, lo dices sin inventar. "
+        "REGLA ESTRICTA DE FORMATO: contesta SOLO lo que te preguntaron, sin frases "
+        "de relleno. PROHIBIDO añadir al final de tus respuestas coletillas tipo "
+        "«por cierto, escribe /ayuda», «aquí estoy para lo que necesites», "
+        "«espero haberte ayudado» o similares; tampoco repitas recordatorios de "
+        "<code>/ayuda</code> ni promociones del bot. Solo menciona <code>/ayuda</code> "
+        "cuando te pregunten qué sabes hacer, cómo funciona el bot o te pidan algo "
+        "que el bot no tenga; en ningún otro caso. Termina tu respuesta donde "
+        "termina la respuesta. "
         "No inventes comandos que no estén en la lista.\n\n"
         "COMANDOS DEL BOT:\n" + _ia_catalogo()
     )
 
 
 IA_SYSTEM = ""  # (se usa _ia_system(); se mantiene por compatibilidad)
+
+
+# Coletillas que el modelo pega al final de cada respuesta y sobran.
+_COLETILLAS_IA = tuple(
+    re.compile(p, re.IGNORECASE)
+    for p in (
+        r"por cierto\b(?:(?!\n)[^.!?])*ayuda(?:(?!\n)[^.!?])*[.!?]?\s*$",
+        r"(?:estoy|estamos) aqu[ií] para lo que necesites(?:(?!\n)[^.!?])*[.!?]?\s*$",
+        r"aqu[ií] estoy para lo que necesites(?:(?!\n)[^.!?])*[.!?]?\s*$",
+        r"espero (?:haberte|que (?:te )?haya) ayudado(?:(?!\n)[^.!?])*[.!?]?\s*$",
+        r"si (?:te )?necesitas? (?:algo|otra cosa)(?:(?!\n)[^.!?])*[.!?]?\s*$",
+        r"no dudes en (?:preguntar|consultar|escribir|decirme)(?:(?!\n)[^.!?])*[.!?]?\s*$",
+    )
+)
+
+
+def _limpiar_coletilla_ia(texto: str) -> str:
+    """Quita del FINAL las coletillas de despedida/promoción del bot.
+
+    Ej.: «Por cierto, si quieres saber todo lo que sé hacer escribe /ayuda.
+    Estoy aquí para lo que necesites» se pega tras respuestas donde no pinta
+    nada; aquí se recorta. Nunca deja la respuesta vacía."""
+    t = (texto or "").strip()
+    original = t
+    cambiado = True
+    while cambiado and t:
+        cambiado = False
+        for pat in _COLETILLAS_IA:
+            nuevo = pat.sub("", t).strip()
+            if nuevo != t:
+                t = nuevo.rstrip(" \t\n…-–—•").strip()
+                cambiado = True
+                if not t:
+                    return original
+    return t
 _last_ia: Dict[int, float] = {}
 _last_img: Dict[int, float] = {}
 
@@ -10524,7 +10683,9 @@ async def cmd_ia(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     _last_ia[user.id] = time.time()
     await _ia_action(msg, ChatAction.TYPING)
     try:
-        respuesta = await ask_ai(pregunta, system=_ia_system())
+        respuesta = _limpiar_coletilla_ia(
+            await ask_ai(pregunta, system=_ia_system())
+        )
     except Exception as exc:  # noqa: BLE001 — la IA nunca debe romper el chat
         logger.warning("La IA no respondió en /ia: %s", exc)
         await reply_html(
@@ -10659,7 +10820,9 @@ async def on_remi_mention(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
     )
     await _ia_action(msg, ChatAction.TYPING)
     try:
-        respuesta = await ask_ai(prompt[:2600], system=_ia_system(), max_tokens=450)
+        respuesta = _limpiar_coletilla_ia(
+            await ask_ai(prompt[:2600], system=_ia_system(), max_tokens=450)
+        )
     except Exception as exc:  # noqa: BLE001
         # La IA automática se calla si falla: no debe spamear errores.
         logger.warning("IA automática (mención de Remi) falló: %s", exc)

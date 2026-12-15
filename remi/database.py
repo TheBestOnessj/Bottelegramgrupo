@@ -464,6 +464,20 @@ class Database:
             )
             """
         )
+        # Caché @usuario → id por grupo (para poder usar /promote @usuario y
+        # similares aunque el usuario nunca le haya dado /start al bot).
+        self.execute(
+            f"""
+            CREATE TABLE IF NOT EXISTS user_handles (
+                chat_id {int_type} NOT NULL,
+                username TEXT NOT NULL,
+                user_id {int_type} NOT NULL,
+                name TEXT DEFAULT '',
+                updated_at {int_type} DEFAULT 0,
+                PRIMARY KEY (chat_id, username)
+            )
+            """
+        )
         # Citas guardadas por grupo (búsqueda con /buscarcita) y sus votos.
         self.execute(
             f"""
