@@ -9290,9 +9290,20 @@ _ERRORES_PERMISO = (
 # …y estos significan «la cuenta del solicitante ya no existe / la solicitud
 # caducó»: se descartan y el lote SIGUE con el resto.
 _ERRORES_CUENTA = (
-    "user_id_invalid", "user not found", "user_not_found", "user is deactivated",
-    "user is deleted", "user deleted", "user_deleted", "peer_id_invalid",
-    "query is too old", "query_id_invalid", "expired",
+    "user_id_invalid",
+    "user not found",
+    "user_not_found",
+    "user is deactivated",
+    "user is deleted",
+    "user deleted",
+    "user_deleted",
+    "peer_id_invalid",
+    "query is too old",
+    "query_id_invalid",
+    "expired",
+    "hide_requester_missing",
+    "requester missing",
+    "requester is missing",
 )
 
 
@@ -9374,6 +9385,8 @@ async def _apply_join_request(bot, chat_id: int, user_id: int, approve: bool) ->
                 "bot" in bajo and ("kicked" in bajo or "not a member" in bajo)
             ):
                 return f"sin_permiso:{exc}"
+            if _es_cuenta_muerta(bajo):
+                return "caducada"
             return f"error:{exc}"
         except TelegramError as exc:
             return f"error:{exc}"
