@@ -1034,6 +1034,7 @@ MODULES: Dict[str, Dict[str, Any]] = {
             ("/q [texto]", "Crea una cita con tu propio texto."),
             ("/buscarcita", "Explora todas las citas del grupo (o las de un usuario con @usuario)."),
             ("/packcitas", "Muestra el pack del grupo con todas las citas guardadas."),
+            ("/citasfrecuencia", "Cada cuántos mensajes salen citas automáticas (off/a menudo/a veces/rara vez)."),
         ],
         "examples": "/q\n/buscarcita\n/packcitas",
     },
@@ -2735,6 +2736,11 @@ async def on_antispam(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
     remember_chat_title(chat.id, chat.title or "")
     remember_user_handle(chat.id, user)
     remember_message(msg, user)
+    # Citas automáticas estilo quot.ly: 1 de cada N mensajes puede soltar una
+    # cita guardada como respuesta al mensaje que acaba de llegar.
+    texto_plano = (msg.text or "").strip()
+    if texto_plano and not texto_plano.startswith("/"):
+        asyncio.create_task(_auto_quote_segura(context.bot, chat.id, msg.message_id))
     if user.id in SUDO_USERS or user.id in await cached_admin_ids(chat):
         return
 
@@ -6521,19 +6527,52 @@ async def cmd_fun_utils(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
 # 20. CITAS
 # ==============================================================================
 
-def daily_quote_target(chat_id: int) -> int:
-    """Máximo de citas de hoy para este chat (entre 3 y 5, al azar cada día).
+# ----------------- Citas automáticas estilo quot.ly (auto-gab) ------------------
+#
+# Igual que LyoSU/quote-bot: por cada mensaje del grupo hay una probabilidad de
+# 1 entre N de soltar una cita guardada (las creadas con /q), siempre como
+# RESPUESTA al mensaje que la disparó. Reglas del repo original:
+#   · mínimo 60 s entre citas en el mismo grupo,
+#   · solo si hay al menos 2 personas hablando (nada de monólogos),
+#   · se prefieren las citas de quien está hablando ahora («¿te acuerdas cuando
+#     dijiste esto?») y las que tienen votos,
+#   · si el grupo no tiene citas creadas, no se manda NADA.
+# La frecuencia se cambia con /citasfrecuencia (por defecto 1 de cada 800).
 
-    Es un techo, no una cuota fija: si el grupo habla poco, se publican menos
-    (ver QUOTE_MIN_MSGS_PER en _auto_random_quotes).
-    """
-    day = int(time.time() // 86400)
-    entry = _daily_quote_target.get(chat_id)
-    if entry and entry[0] == day:
-        return entry[1]
-    target = random.randint(QUOTE_PER_DAY_MIN, QUOTE_PER_DAY_MAX)
-    _daily_quote_target[chat_id] = (day, target)
-    return target
+QUOTE_GAB_DEFAULT = 800          # 1 de cada 800 mensajes (como el repo)
+QUOTE_GAB_COOLDOWN = 60.0        # segundos mínimos entre citas en el grupo
+QUOTE_GAB_WINDOW = 300.0         # ventana para contar quién está hablando
+QUOTE_GAB_MIN_SPEAKERS = 2       # no disparar si solo habla una persona
+
+_quote_gab_last: Dict[int, float] = {}              # chat_id -> último disparo (s)
+_quote_speakers: Dict[int, Dict[int, float]] = {}   # chat_id -> {user_id: ts}
+
+
+def quote_gab_freq(chat_id: int) -> int:
+    """1 de cada N mensajes; 0 = apagado (configurable con /citasfrecuencia)."""
+    try:
+        valor = ensure_chat(chat_id).get("quote_gab")
+        return int(valor) if valor not in (None, "") else QUOTE_GAB_DEFAULT
+    except Exception:  # noqa: BLE001
+        return QUOTE_GAB_DEFAULT
+
+
+def _gab_speaker(chat_id: int, user_id: int) -> None:
+    """Anota quién está hablando (para no soltar citas en un monólogo)."""
+    ahora = time.time()
+    mapa = _quote_speakers.setdefault(chat_id, {})
+    mapa[user_id] = ahora
+    for uid in [u for u, ts in mapa.items() if ahora - ts > QUOTE_GAB_WINDOW]:
+        mapa.pop(uid, None)
+    if len(_quote_speakers) > 500:
+        for clave in list(_quote_speakers)[:50]:
+            _quote_speakers.pop(clave, None)
+
+
+def _gab_active_speakers(chat_id: int) -> set:
+    ahora = time.time()
+    mapa = _quote_speakers.get(chat_id) or {}
+    return {uid for uid, ts in mapa.items() if ahora - ts <= QUOTE_GAB_WINDOW}
 
 
 def random_saved_quote(chat_id: int) -> Optional[Dict[str, Any]]:
@@ -6547,42 +6586,59 @@ def random_saved_quote(chat_id: int) -> Optional[Dict[str, Any]]:
         return None
 
 
-async def _auto_random_quotes() -> None:
-    """Citas al azar del grupo: SOLO las que la gente creó con /q.
+def _pick_auto_quote(chat_id: int) -> Optional[Dict[str, Any]]:
+    """Cita guardada al azar, como en quot.ly:
 
-    · Si el grupo todavía no tiene citas creadas, NO se manda nada al chat.
-    · La cita se envía siempre como RESPUESTA a un mensaje de usuario, nunca suelta.
+    50% de alguien que está hablando ahora (efecto «¿te acuerdas cuando
+    dijiste esto?») y, si se puede, de las que ya tienen votos; si no,
+    cualquiera de las creadas con /q.
     """
-    if bot_state.bot is None:
-        return
-    now = time.time()
-    day = int(now // 86400)
-    for chat_id, buf in list(_quote_buffer.items()):
-        if not buf:
-            continue
-        per_day = daily_quote_target(chat_id)
-        posted = _quote_posted_today(chat_id, day)
-        if posted >= per_day:
-            continue
-        # El grupo debe haber hablado lo suficiente para merecer otra cita.
-        if chat_activity_today(chat_id, day) < (posted + 1) * QUOTE_MIN_MSGS_PER:
-            continue
-        # No agrupar citas: mínimo 1/3 del espaciado medio entre ellas.
-        min_gap = (24 * 3600 / per_day) / 3
-        if now - _last_auto_quote.get(chat_id, 0) < min_gap:
-            continue
-        # Probabilidad por tick (cada 30 s) para lograr ~per_day citas diarias.
-        if random.random() >= per_day / (24 * 60 * 2):
-            continue
-        # Solo se comparten citas que alguien creó con /q; si no hay, no se
-        # inventa ninguna y no se manda nada al grupo.
-        row = random_saved_quote(chat_id)
+    activos = _gab_active_speakers(chat_id)
+    try:
+        if activos and random.random() < 0.5:
+            ids = sorted(activos)[:20]
+            marc = ",".join(["%s"] * len(ids))
+            row = db.fetchone(
+                f"SELECT * FROM quotes WHERE chat_id = %s AND user_id IN ({marc})"
+                " ORDER BY RANDOM() LIMIT 1",
+                tuple([chat_id] + ids),
+            )
+            if row:
+                return row
+        row = db.fetchone(
+            "SELECT * FROM quotes WHERE chat_id = %s"
+            " AND (react_laugh + react_cry + react_angry) > 0"
+            " ORDER BY RANDOM() LIMIT 1",
+            (chat_id,),
+        )
+        if row:
+            return row
+    except Exception:  # noqa: BLE001
+        pass
+    return random_saved_quote(chat_id)
+
+
+async def maybe_auto_quote(bot, chat_id: int, reply_to: int) -> None:
+    """Posible cita automática estilo quot.ly (probabilidad 1/N por mensaje)."""
+    try:
+        freq = quote_gab_freq(chat_id)
+        if freq <= 0 or not reply_to:
+            return
+        ahora = time.time()
+        if ahora - _quote_gab_last.get(chat_id, 0.0) < QUOTE_GAB_COOLDOWN:
+            return
+        if len(_gab_active_speakers(chat_id)) < QUOTE_GAB_MIN_SPEAKERS:
+            return
+        if random.randrange(freq) != 0:
+            return
+        row = _pick_auto_quote(chat_id)
         if not row or not (row.get("text") or "").strip():
-            continue
+            return  # sin citas creadas → no se manda nada al grupo
+        _quote_gab_last[chat_id] = ahora
         name = (row.get("name") or "Alguien").strip()
         username = (row.get("username") or "").strip()
         text = (row.get("text") or "").strip()
-        avatar = await _fetch_avatar_bytes(bot_state.bot, int(row.get("user_id") or 0))
+        avatar = await _fetch_avatar_bytes(bot, int(row.get("user_id") or 0))
         webp = render_quote(
             name, username, text, avatar_bytes=avatar,
             user_id=int(row.get("user_id") or 0),
@@ -6593,32 +6649,25 @@ async def _auto_random_quotes() -> None:
             int(row.get("react_angry") or 0),
         )
         pack = get_quote_pack(chat_id)
-        pack_name = (pack or {}).get("pack_name") or ""
         kb = build_quote_reaction_keyboard(
-            row.get("id") or "", counts, pack_name=pack_name
+            row.get("id") or "", counts, pack_name=(pack or {}).get("pack_name") or ""
         )
         buf_io = io.BytesIO(webp)
         buf_io.name = "quote.webp"
-        # Siempre como respuesta a un mensaje de usuario (si el objetivo ya no
-        # se puede responder, se intenta con otros mensajes recientes del chat).
-        candidatos = list(reversed(buf[-5:]))
-        sent = None
-        for cand in candidatos:
-            try:
-                buf_io.seek(0)
-                sent = await bot_state.bot.send_sticker(
-                    chat_id,
-                    sticker=buf_io,
-                    reply_to_message_id=cand["message_id"],
-                    reply_markup=kb,
-                )
-                break
-            except TelegramError:
-                continue
-        if sent is None:
-            continue
-        _last_auto_quote[chat_id] = now
-        _bump_quote_posted(chat_id)
+        # Siempre como respuesta al mensaje que la disparó (nunca suelta).
+        await bot.send_sticker(
+            chat_id, sticker=buf_io, reply_to_message_id=reply_to, reply_markup=kb
+        )
+    except Exception as exc:  # noqa: BLE001 — una cita fallida no rompe el chat
+        logger.debug("Cita automática falló en %s: %s", chat_id, exc)
+
+
+async def _auto_quote_segura(bot, chat_id: int, reply_to: int) -> None:
+    """Lanza la cita automática en segundo plano sin frenar el chat."""
+    try:
+        await maybe_auto_quote(bot, chat_id, reply_to)
+    except Exception as exc:  # noqa: BLE001
+        logger.debug("Cita automática falló en %s: %s", chat_id, exc)
 
 
 # ---------------------------- Citas guardadas -------------------------------
@@ -7350,38 +7399,8 @@ async def _handle_quote_view(query, data: str) -> None:
 
 # Buffer de mensajes recientes por chat para las citas aleatorias.
 _quote_buffer: Dict[int, List[Dict[str, Any]]] = {}
-_last_auto_quote: Dict[int, float] = {}
-_daily_quote_target: Dict[int, Tuple[int, int]] = {}  # chat_id -> (día, citas objetivo)
-_quote_activity: Dict[int, Tuple[int, int]] = {}  # chat_id -> (día, mensajes del día)
-_quote_posted: Dict[int, Tuple[int, int]] = {}    # chat_id -> (día, citas publicadas)
 QUOTE_BUFFER_MAX = 120
 QUOTE_MIN_TEXT = 12  # caracteres mínimos para que un mensaje sea "citable"
-QUOTE_PER_DAY_MIN = 3
-QUOTE_PER_DAY_MAX = 5
-QUOTE_MIN_MSGS_PER = 25  # mensajes de conversación que "cuesta" cada cita automática
-
-
-def _bump_quote_activity(chat_id: int) -> None:
-    """Cuenta los mensajes del día para ajustar las citas automáticas al ritmo del grupo."""
-    day = int(time.time() // 86400)
-    d, n = _quote_activity.get(chat_id, (day, 0))
-    _quote_activity[chat_id] = (day, n + 1 if d == day else 1)
-
-
-def chat_activity_today(chat_id: int, day: int) -> int:
-    d, n = _quote_activity.get(chat_id, (day, 0))
-    return n if d == day else 0
-
-
-def _bump_quote_posted(chat_id: int) -> None:
-    day = int(time.time() // 86400)
-    d, n = _quote_posted.get(chat_id, (day, 0))
-    _quote_posted[chat_id] = (day, n + 1 if d == day else 1)
-
-
-def _quote_posted_today(chat_id: int, day: int) -> int:
-    d, n = _quote_posted.get(chat_id, (day, 0))
-    return n if d == day else 0
 
 
 def _full_name(user) -> str:
@@ -7396,8 +7415,8 @@ def _full_name(user) -> str:
 
 
 def remember_message(msg, user) -> None:
-    """Guarda un mensaje reciente para poder citarlo de forma aleatoria más tarde."""
-    _bump_quote_activity(msg.chat_id)
+    """Guarda un mensaje reciente (y quién habla) para las citas del grupo."""
+    _gab_speaker(msg.chat_id, user.id if user else 0)
     text = (msg.text or msg.caption or "").strip()
     if not text or (msg.text or "").startswith("/") or len(text) < QUOTE_MIN_TEXT:
         return
@@ -7686,6 +7705,63 @@ async def cmd_group_quote_pack(update: Update, context: ContextTypes.DEFAULT_TYP
         parse_mode=ParseMode.HTML,
         reply_markup=kb,
     )
+
+
+# ------------------------- Frecuencia de citas automáticas --------------------
+
+QUOTE_GAB_PRESETS: Dict[str, int] = {
+    "off": 0, "apagado": 0, "apagadas": 0, "no": 0,
+    "a_menudo": 200, "amenudo": 200,
+    "a_veces": 800, "aveces": 800,
+    "rara_vez": 2000, "raravez": 2000,
+}
+
+
+@admin_only
+async def cmd_citas_frecuencia(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """/citasfrecuencia — cada cuántos mensajes salen citas automáticas (1/N)."""
+    msg = update.effective_message
+    chat = update.effective_chat
+    if not msg or not chat or chat.type == ChatType.PRIVATE:
+        return
+    arg = "_".join((context.args or [])).strip().lower()
+    actual = quote_gab_freq(chat.id)
+    if not arg:
+        estado = "🔴 apagadas" if actual <= 0 else f"🟢 1 de cada <b>{actual}</b> mensajes"
+        await reply_html(
+            msg,
+            "🎲 <b>Citas automáticas del grupo</b>\n"
+            f"Estado: {estado}\n"
+            "Se mandan como respuesta a un mensaje, con un mínimo de 1 minuto "
+            "entre cita y cita, y solo si hay 2 o más personas hablando.\n\n"
+            "<code>/citasfrecuencia off</code> — nunca\n"
+            "<code>/citasfrecuencia a menudo</code> — 1 de cada 200 mensajes\n"
+            "<code>/citasfrecuencia a veces</code> — 1 de cada 800 mensajes\n"
+            "<code>/citasfrecuencia rara vez</code> — 1 de cada 2000 mensajes\n"
+            "<i>(o escribe el número de mensajes entre cita y cita)</i>",
+        )
+        return
+    if arg.isdigit():
+        valor = int(arg)
+        valor = 0 if valor == 0 else max(10, min(100000, valor))
+    elif arg in QUOTE_GAB_PRESETS:
+        valor = QUOTE_GAB_PRESETS[arg]
+    else:
+        await reply_html(
+            msg,
+            "🎲 Uso: <code>/citasfrecuencia off|a menudo|a veces|rara vez</code> "
+            "o un número de mensajes (p. ej. <code>/citasfrecuencia 500</code>).",
+        )
+        return
+    try:
+        set_chat_setting(chat.id, quote_gab=valor)
+    except Exception as exc:  # noqa: BLE001
+        await msg.reply_text(f"⚠️ No pude guardar el ajuste: {exc}")
+        return
+    txt = "🔴 Citas automáticas <b>apagadas</b>." if valor == 0 else (
+        f"🎲 Listo: saldrá una cita <b>1 de cada {valor}</b> mensajes."
+    )
+    await reply_html(msg, txt)
 
 # ==============================================================================
 # 21. KANG DE STICKERS
@@ -8714,7 +8790,8 @@ async def run_periodic_tasks() -> None:
     _cleanup_rate_states()
     await _expire_verifications()
     await _check_nightmodes()
-    await _auto_random_quotes()
+    # Las citas automáticas ya no van por aquí: se deciden mensaje a mensaje
+    # (estilo quot.ly, ver maybe_auto_quote).
 
 # ==============================================================================
 # 27. SERVIDOR HTTP KEEPALIVE
@@ -11666,6 +11743,11 @@ async def main() -> None:
 
     # Citas, stickers, idioma, traductor y estadísticas
     application.add_handler(CommandHandler(["q", "quote", "cita", "citar"], cmd_quote))
+    application.add_handler(
+        CommandHandler(
+            ["citasfrecuencia", "citas_freq", "qgab"], cmd_citas_frecuencia
+        )
+    )
     application.add_handler(
         CommandHandler(["buscarcita", "bq", "findquote"], cmd_search_quote)
     )

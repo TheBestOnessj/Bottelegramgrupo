@@ -315,6 +315,8 @@ class Database:
                 "WHERE nightmode_start != '' AND nightmode_end != ''"
             )
         self.ensure_column("chat_settings", "nightmode_block_set INTEGER DEFAULT 0")
+        # Citas automáticas estilo quot.ly: 1 de cada N mensajes (0 = apagadas).
+        self.ensure_column("chat_settings", f"quote_gab INTEGER DEFAULT 800")
 
         # Bases creadas por versiones antiguas del bot: columnas que puedan
         # faltar (el título de los grupos se guarda para buscar por nombre).

@@ -583,9 +583,9 @@ def render_quote_image(
             if len(label) <= 2:
                 break
 
-    b_x0 = M + AV // 2 + GAP // 2
-    b_x1 = b_x0 + inner_w + PAD * 2
-    tx = b_x0 + PAD
+    b_x0 = M + AV // 2 + 6          # el avatar pisa el borde izquierdo del bocadillo
+    tx = M + AV + 20                # el texto empieza SIEMPRE a la derecha del avatar
+    b_x1 = tx + inner_w + PAD
     # El lienzo cubre SIEMPRE todo lo dibujado (nada se recorta por la derecha).
     W = int(
         max(
@@ -611,7 +611,7 @@ def render_quote_image(
     if media_bytes:
         try:
             mimg = Image.open(io.BytesIO(media_bytes)).convert("RGBA")
-            max_mw = inner_w + PAD * 2 - 24
+            max_mw = inner_w
             scale = min(1.0, max_mw / max(1, mimg.size[0]), 360 / max(1, mimg.size[1]))
             media_w = max(1, int(mimg.size[0] * scale))
             media_h = max(1, int(mimg.size[1] * scale))
@@ -669,7 +669,6 @@ def render_quote_image(
     img.alpha_composite(ring, (av_x - 4, av_y - 4))
 
     # --- contenido del bocadillo ---
-    tx = b_x0 + PAD
     y = bubble_y0 + PAD
 
     if forward_label:
@@ -726,10 +725,23 @@ def render_quote_image(
         except Exception:  # noqa: BLE001
             pass
 
-    # --- recorte al contenido + reescalado al tamaño del sticker ---
+    # --- recorte al contenido + hueco para el sello de hora de Telegram ---
     bbox = img.getchannel("A").getbbox()
     if bbox:
         img = img.crop(bbox)
+    w, h = img.size
+    # Telegram pinta la hora del mensaje («3:47 AM») en una píldora gris pegada
+    # a la esquina inferior derecha DEL PROPIO sticker. Se deja esa esquina en
+    # transparente para que la píldora no tape el texto (como hace quot.ly).
+    pad_r = int(w * 0.22)
+    pad_b = int(h * 0.15)
+    pad_l = int(w * 0.05)
+    pad_t = int(h * 0.05)
+    con_hueco = Image.new(
+        "RGBA", (w + pad_l + pad_r, h + pad_t + pad_b), (0, 0, 0, 0)
+    )
+    con_hueco.paste(img, (pad_l, pad_t))
+    img = con_hueco
     w, h = img.size
     scale = width_max / max(w, h)
     if scale < 1:
