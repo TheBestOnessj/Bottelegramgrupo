@@ -1,0 +1,8 @@
+__pycache__/
+*.pyc
+*.db
+.env
+gemini_key.txt
+cerebras_key.txt
+openrouter_key.txt
+groq_key.txt
