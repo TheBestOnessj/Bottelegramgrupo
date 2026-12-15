@@ -21,11 +21,18 @@ from datetime import datetime, timedelta, timezone
 from functools import wraps
 from typing import Any, Dict, List, Optional, Tuple
 from aiohttp import web
-from telegram import ChatPermissions, InlineKeyboardButton, InlineKeyboardMarkup, Update
+from telegram import (
+    ChatPermissions,
+    InlineKeyboardButton,
+    InlineKeyboardMarkup,
+    ReplyParameters,
+    Update,
+)
 from telegram.constants import ChatAction, ChatMemberStatus, ChatType, ParseMode
 from telegram.error import BadRequest, Forbidden, RetryAfter, TelegramError
 from telegram.ext import (
     Application,
+    BaseRateLimiter,
     CallbackQueryHandler,
     ChatJoinRequestHandler,
     ChatMemberHandler,
@@ -39,11 +46,6 @@ try:
     from telegram import InputSticker
 except ImportError:
     InputSticker = None
-
-try:
-    from telegram.ext import AIORateLimiter
-except ImportError:
-    AIORateLimiter = None
 
 from remi.config import (
     ANNOUNCE_URL,
@@ -9421,7 +9423,7 @@ async def _process_join_requests(
     progreso["total"] = total
     progreso["hechas"] = 0
 
-    def _marcar(resueltas: List[Tuple[int, str]]) -> None:
+    async def _marcar(resueltas: List[Tuple[int, str]]) -> None:
         # Una consulta por estado y tanda: con 20.000 filas no se puede hacer
         # commit solicitud a solicitud. Un fallo de BD no debe cortar el lote:
         # lo importante es aprobar y avisar; se registra y se sigue.
@@ -9431,7 +9433,8 @@ async def _process_join_requests(
         for status, user_ids in grupos.items():
             marcas = ",".join("%s" for _ in user_ids)
             try:
-                db.execute(
+                await asyncio.to_thread(
+                    db.execute,
                     f"UPDATE join_requests SET status = %s "
                     f"WHERE chat_id = %s AND user_id IN ({marcas})",
                     (status, chat.id, *user_ids),
@@ -9488,7 +9491,7 @@ async def _process_join_requests(
                     verbo, user_id, chat.id, resultado,
                 )
             if len(resueltas) >= 5:  # la BD se actualiza por tandas, no una a una
-                _marcar(resueltas)
+                await _marcar(resueltas)
                 resueltas = []
             progreso["hechas"] = revisadas
 
@@ -9506,7 +9509,7 @@ async def _process_join_requests(
         error_lote = str(exc) or type(exc).__name__
         logger.exception("Lote de solicitudes de %s interrumpido: %s", chat.id, exc)
     if resueltas:
-        _marcar(resueltas)
+        await _marcar(resueltas)
 
     icono = "✅" if approve else "👢"
     # Resumen del lote en un solo mensaje: cuántas se resolvieron y por qué no
@@ -9604,12 +9607,16 @@ async def _start_join_batch(
         )
         return None
 
-    # Las solicitudes ya resueltas se guardan un tiempo por si acaso y luego se limpian.
-    db.execute(
+    # Las solicitudes ya resueltas se guardan un tiempo por si acaso y luego se
+    # limpian. Las consultas a la BD van por un hilo aparte: son llamadas de red
+    # y, si se hacen desde el event loop, retrasan todo lo demás.
+    await asyncio.to_thread(
+        db.execute,
         "DELETE FROM join_requests WHERE status != 'pending' AND requested_at < %s",
         (int(time.time()) - JOIN_REQUEST_CLEAN_DAYS * 24 * 3600,),
     )
-    rows = db.fetchall(
+    rows = await asyncio.to_thread(
+        db.fetchall,
         "SELECT user_id, user_name FROM join_requests "
         "WHERE chat_id = %s AND status = 'pending' ORDER BY requested_at DESC",
         (chat.id,),
@@ -9634,17 +9641,29 @@ async def _start_join_batch(
 
     # Se avisa AL MOMENTO de que el lote empieza (ese mismo aviso se actualiza
     # con el progreso y al final pasa a ser el resumen): antes no se decía nada
-    # hasta el final y parecía que el bot se había colgado.
+    # hasta el final y parecía que el bot se había colgado. Va con prioridad para
+    # no esperar la cola de envíos del grupo (bienvenidas, vídeos, IA…).
     ack = None
+    texto_ack = (
+        "⏳ <b>Procesando las solicitudes de unión…</b>\n"
+        f"<i>Empiezo ya mismo ({len(rows)} registros, las más recientes "
+        "primero). Te aviso aquí mismo con el resumen.</i>"
+    )
     try:
-        ack = await msg.reply_text(
-            "⏳ <b>Procesando las solicitudes de unión…</b>\n"
-            f"<i>Empiezo ya mismo ({len(rows)} registros, las más recientes "
-            "primero). Te aviso aquí mismo con el resumen.</i>",
+        ack = await context.bot.send_message(
+            chat_id=msg.chat_id,
+            text=texto_ack,
             parse_mode=ParseMode.HTML,
+            reply_parameters=ReplyParameters(
+                message_id=msg.message_id, allow_sending_without_reply=True
+            ),
+            rate_limit_args="urgente",
         )
     except Exception:  # noqa: BLE001 — el lote no depende del aviso
-        ack = None
+        try:
+            ack = await msg.reply_text(texto_ack, parse_mode=ParseMode.HTML)
+        except Exception:  # noqa: BLE001
+            ack = None
     progreso = _join_progress.setdefault(chat.id, {"total": len(rows), "hechas": 0})
     progreso["total"] = len(rows)
     progreso["hechas"] = 0
@@ -9680,7 +9699,8 @@ async def cmd_join_requests(update: Update, context: ContextTypes.DEFAULT_TYPE) 
         tarea = _join_batches.get(chat.id)
         trabajando = tarea is not None and not tarea.done()
         if await is_user_admin(update, context):
-            pendientes = db.fetchone(
+            pendientes = await asyncio.to_thread(
+                db.fetchone,
                 "SELECT COUNT(*) AS n FROM join_requests "
                 "WHERE chat_id = %s AND status = 'pending'",
                 (chat.id,),
@@ -11955,6 +11975,101 @@ async def on_chat_migrate(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
     invalidate_fed(new_id)
     logger.info("Chat migrado %s -> %s (configuración conservada)", old_id, new_id)
 
+# ==============================================================================
+# LÍMITE DE PETICIONES A TELEGRAM (RATE LIMITER)
+# ==============================================================================
+#
+# Telegram permite ~20 MENSAJES por minuto en cada grupo y ~30 peticiones por
+# segundo en total. El limitador que trae python-telegram-bot aplica el cupo del
+# grupo a TODAS las llamadas que llevan chat_id —también a getChatMember, a
+# aprobar solicitudes o a borrar mensajes—, así que en un grupo activo ese cupo
+# se lo comen los envíos (bienvenidas, IA, filtros) y los comandos se quedan
+# esperando detrás: era lo que hacía que /aceptar_todas tardara un montón en
+# empezar a aceptar aunque el lote estuviera bien.
+#
+# Aquí el cupo del grupo se aplica SOLO a los métodos que envían contenido (la
+# regla real de Telegram). Las consultas y la administración van por el cupo
+# global; quien necesite salir de la cola de envíos puede pasar
+# rate_limit_args="urgente" (se usa en el aviso de «lote en curso»).
+_ENVIOS_GRUPO = ("send", "forward", "copy")
+_GRUPOS_MAX = 300
+
+
+class _Cubo:
+    """Cubo de tokens: como mucho `tasa` acciones por `periodo` segundos."""
+
+    def __init__(self, tasa: float, periodo: float):
+        self.tasa = float(tasa)
+        self.periodo = float(periodo)
+        self.tokens = self.tasa
+        self.ultimo = time.monotonic()
+        self.candado = asyncio.Lock()
+
+    async def adquirir(self) -> None:
+        if self.tasa <= 0 or self.periodo <= 0:
+            return  # sin límite
+        async with self.candado:
+            while True:
+                ahora = time.monotonic()
+                self.tokens = min(
+                    self.tasa,
+                    self.tokens + (ahora - self.ultimo) * self.tasa / self.periodo,
+                )
+                self.ultimo = ahora
+                if self.tokens >= 1:
+                    self.tokens -= 1
+                    return
+                await asyncio.sleep((1 - self.tokens) * self.periodo / self.tasa)
+
+
+class RateLimiterRemi(BaseRateLimiter):
+    """Cupo global (30 pet/s) + cupo de envíos por grupo (20/min), y nada más.
+
+    Las consultas (get_chat_member, aprobar solicitudes…) no se encolan detrás
+    de los envíos, así que los comandos responden al momento.
+    """
+
+    def __init__(
+        self,
+        global_tasa: float = 30.0,
+        global_periodo: float = 1.0,
+        grupo_tasa: float = 20.0,
+        grupo_periodo: float = 60.0,
+    ) -> None:
+        self._global = _Cubo(global_tasa, global_periodo)
+        self._grupo_tasa = grupo_tasa
+        self._grupo_periodo = grupo_periodo
+        self._grupos: Dict[Any, _Cubo] = {}
+
+    async def initialize(self) -> None:
+        return None
+
+    async def shutdown(self) -> None:
+        self._grupos.clear()
+
+    async def process_request(
+        self, callback, args, kwargs, endpoint, data, rate_limit_args
+    ):
+        chat_id = data.get("chat_id") if isinstance(data, dict) else None
+        prioridad = rate_limit_args == "urgente"
+        es_envio = isinstance(endpoint, str) and endpoint.lower().startswith(_ENVIOS_GRUPO)
+        cubo = None
+        if chat_id is not None and es_envio and not prioridad:
+            cubo = self._grupos.get(chat_id)
+            if cubo is None:
+                if len(self._grupos) >= _GRUPOS_MAX:
+                    self._grupos.clear()
+                cubo = _Cubo(self._grupo_tasa, self._grupo_periodo)
+                self._grupos[chat_id] = cubo
+        await self._global.adquirir()
+        if cubo is not None:
+            await cubo.adquirir()
+        # Igual que pide la interfaz: se llama al callback y se devuelve su
+        # resultado sin tocar las demás excepciones (un flood lo gestiona quien
+        # llamó, que es quien sabe qué hacer con esa petición concreta).
+        return await callback(*args, **kwargs)
+
+
 async def main() -> None:
     if not TOKEN:
         raise RuntimeError("Falta la variable de entorno TOKEN.")
@@ -11979,23 +12094,14 @@ async def main() -> None:
     # (subir el vídeo de bienvenida, renderizar una cita, llamar a la IA…), todos
     # los demás esperan y un comando como /aceptar_todas puede tardar minutos en
     # ejecutarse. Con updates en paralelo se atienden al momento.
-    builder = builder.concurrent_updates(8)
-    # El rate limiter es opcional: si el paquete aiolimiter no está instalado,
-    # AIORateLimiter puede fallar al construirse (no solo al importarse).
-    rate_limiter_ok = False
-    if AIORateLimiter is not None:
-        try:
-            builder = builder.rate_limiter(AIORateLimiter())
-            rate_limiter_ok = True
-        except Exception as exc:
-            logger.warning("Rate limiter no disponible: %s", exc)
-    if rate_limiter_ok:
-        logger.info("Rate limiter activado.")
-    else:
-        logger.warning(
-            "El bot arranca sin rate limiter. Instala "
-            "'python-telegram-bot[rate-limiter]' (o aiolimiter) para activarlo."
-        )
+    builder = builder.concurrent_updates(24)
+    # Limitador propio (ver arriba): el cupo del grupo solo cuenta los envíos,
+    # así que los comandos no se quedan esperando detrás de las bienvenidas.
+    builder = builder.rate_limiter(RateLimiterRemi())
+    logger.info(
+        "Rate limiter activado: 30 pet/s global · 20 envíos/min por grupo "
+        "(consultas y administración sin cola de envíos)."
+    )
     application = builder.build()
 
     # Comandos principales (nombres en español; el inglés queda como alias)
