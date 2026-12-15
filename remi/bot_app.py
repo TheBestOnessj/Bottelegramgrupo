@@ -1028,7 +1028,7 @@ MODULES: Dict[str, Dict[str, Any]] = {
     "Citas": {
         "emoji": "💬",
         "status": "done",
-        "desc": "Convierte cualquier mensaje en un sticker tipo cita con estilo chat, con avatar, nombre completo y el texto. Cada cita trae los emojis 😂😭😡 con un voto por persona (cambiar de emoji mueve el voto), se publica en respuesta a un mensaje, y todas las citas quedan guardadas en el grupo: en un pack de citas descargable y en un explorador paginado.",
+        "desc": "Convierte cualquier mensaje en un sticker tipo cita estilo quot.ly: bocadillo con avatar, nombre en color, texto con negrita/cursiva/código, la cita del mensaje al que responde, etiqueta de reenvío y la foto o sticker del mensaje. Cada cita trae los emojis 😂😭😡 con un voto por persona (cambiar de emoji mueve el voto), se publica en respuesta a un mensaje, y todas las citas quedan guardadas en el grupo: en un pack de citas descargable y en un explorador paginado.",
         "commands": [
             ("/q", "Responde a un mensaje y el bot lo convierte en sticker de cita."),
             ("/q [texto]", "Crea una cita con tu propio texto."),
@@ -6583,7 +6583,10 @@ async def _auto_random_quotes() -> None:
         username = (row.get("username") or "").strip()
         text = (row.get("text") or "").strip()
         avatar = await _fetch_avatar_bytes(bot_state.bot, int(row.get("user_id") or 0))
-        webp = render_quote(name, username, text, avatar_bytes=avatar)
+        webp = render_quote(
+            name, username, text, avatar_bytes=avatar,
+            user_id=int(row.get("user_id") or 0),
+        )
         counts = (
             int(row.get("react_laugh") or 0),
             int(row.get("react_cry") or 0),
@@ -6832,6 +6835,84 @@ async def _fetch_avatar_bytes(bot, user_id: int) -> Optional[bytes]:
     return None
 
 
+async def _fetch_media_bytes(bot, msg, max_bytes: int = 4 * 1024 * 1024) -> Optional[bytes]:
+    """Descarga la foto/sticker del mensaje (None si no hay media o falla)."""
+    if not msg:
+        return None
+    file_id = ""
+    if getattr(msg, "photo", None):
+        file_id = msg.photo[-1].file_id
+    elif getattr(msg, "sticker", None) and not getattr(msg.sticker, "is_animated", False):
+        file_id = msg.sticker.file_id
+    elif getattr(msg, "animation", None) and getattr(msg.animation, "thumb", None):
+        file_id = msg.animation.thumb.file_id
+    elif getattr(msg, "video", None) and getattr(msg.video, "thumb", None):
+        file_id = msg.video.thumb.file_id
+    if not file_id:
+        return None
+    try:
+        archivo = await bot.get_file(file_id)
+        data = bytes(await archivo.download_as_bytearray())
+        return data if len(data) <= max_bytes else None
+    except Exception:  # noqa: BLE001 — sin media la cita sale igual
+        return None
+
+
+def _media_icon(msg) -> str:
+    """Emoji que representa la media de un mensaje (para la línea de respuesta)."""
+    if not msg:
+        return ""
+    for attr, icon in (
+        ("photo", "🖼"), ("sticker", "🎨"), ("animation", "▶️"),
+        ("video", "▶️"), ("video_note", "📹"), ("voice", "🎤"),
+        ("audio", "🎵"), ("document", "📄"), ("location", "📍"),
+        ("contact", "👤"), ("poll", "📊"), ("dice", "🎲"),
+        ("game", "🎮"), ("venue", "📍"),
+    ):
+        if getattr(msg, attr, None):
+            return icon
+    return ""
+
+
+def _media_label(msg) -> str:
+    """Texto corto para un mensaje que solo lleva media («🖼 Foto»)."""
+    etiquetas = {
+        "🖼": "Foto", "🎨": "Sticker", "▶️": "Vídeo", "📹": "Vídeo",
+        "🎤": "Mensaje de voz", "🎵": "Audio", "📄": "Documento",
+        "📍": "Ubicación", "👤": "Contacto", "📊": "Encuesta",
+        "🎲": "Dado", "🎮": "Juego",
+    }
+    icono = _media_icon(msg)
+    return f"{icono} {etiquetas.get(icono, 'Media')}".strip() if icono else ""
+
+
+def _forward_label(msg) -> str:
+    """«Reenviado de …» si el mensaje es un reenvío (estilo quot.ly)."""
+    if not msg:
+        return ""
+    origin = getattr(msg, "forward_origin", None)
+    if origin:
+        su = getattr(origin, "sender_user", None)
+        if su:
+            return f"🔁 Reenviado de {_full_name(su)}"
+        chat = getattr(origin, "chat", None)
+        if chat and getattr(chat, "title", None):
+            return f"🔁 Reenviado de {chat.title}"
+        nm = getattr(origin, "sender_user_name", None)
+        if nm:
+            return f"🔁 Reenviado de {nm}"
+    fa = getattr(msg, "forward_from", None)
+    if fa:
+        return f"🔁 Reenviado de {_full_name(fa)}"
+    fc = getattr(msg, "forward_from_chat", None)
+    if fc and getattr(fc, "title", None):
+        return f"🔁 Reenviado de {fc.title}"
+    fs = getattr(msg, "forward_sender_name", None)
+    if fs:
+        return f"🔁 Reenviado de {fs}"
+    return ""
+
+
 # --------------------------------- Citas ------------------------------------
 
 # Diseño de la cita: bocadillo de cristal sobre fondo degradado (estilo bots clásicos).
@@ -6977,7 +7058,7 @@ def _bg_gradient(w: int, h: int):
     return small.resize((w, h), resample)
 
 
-def render_quote(
+def _render_quote_legacy(
     name: str,
     username: str,
     text: str,
@@ -7129,6 +7210,44 @@ def render_quote(
     buf = io.BytesIO()
     img.save(buf, format="WEBP")
     return buf.getvalue()
+
+
+def render_quote(
+    name: str,
+    username: str,
+    text: str,
+    avatar_bytes: Optional[bytes] = None,
+    user_id: int = 0,
+    entities: Optional[list] = None,
+    reply_name: str = "",
+    reply_text: str = "",
+    reply_media_icon: str = "",
+    media_bytes: Optional[bytes] = None,
+    forward_label: str = "",
+) -> bytes:
+    """Cita estilo quot.ly (LyoSU/quote-bot): bocadillo + avatar + respuesta.
+
+    Ver `remi/quote_render.py`. Si algo falla, cae al render antiguo para que
+    /q siga funcionando siempre."""
+    try:
+        from remi.quote_render import render_quote_image
+
+        return render_quote_image(
+            text,
+            name,
+            username,
+            avatar_bytes=avatar_bytes,
+            user_id=user_id,
+            entities=entities,
+            reply_name=reply_name,
+            reply_text=reply_text,
+            reply_media_icon=reply_media_icon,
+            media_bytes=media_bytes,
+            forward_label=forward_label,
+        )
+    except Exception as exc:  # noqa: BLE001 — nunca rompe /q
+        logger.warning("Render estilo quot.ly falló, uso el clásico: %s", exc)
+        return _render_quote_legacy(name, username, text, avatar_bytes=avatar_bytes)
 
 
 # Reacciones de votación de las citas: 😂 cara riendo · 😭 cara llorando · 😡 cara enojada
@@ -7308,9 +7427,9 @@ async def cmd_quote(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         return
 
     replied = msg.reply_to_message
-    if replied and (replied.text or replied.caption):
+    if replied is not None and (replied.text or replied.caption or _media_icon(replied)):
         user = replied.from_user
-        text = (replied.text or replied.caption or "").strip()
+        text = (replied.text or replied.caption or "").strip() or _media_label(replied)
     else:
         user = update.effective_user
         text = " ".join(context.args or []).strip()
@@ -7322,12 +7441,38 @@ async def cmd_quote(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         )
         return
 
+    # Datos extra estilo quot.ly: entidades, cita de respuesta, media y reenvío.
+    entidades = None
+    reply_name = reply_text = reply_media_icon = ""
+    media_bytes = None
+    forward_label = ""
+    if replied is not None and (replied.text or replied.caption):
+        entidades = replied.entities or replied.caption_entities or None
+    if replied is not None:
+        media_bytes = await _fetch_media_bytes(context.bot, replied)
+        forward_label = _forward_label(replied)
+        rr = replied.reply_to_message
+        if rr is not None:
+            r_user = rr.from_user
+            reply_name = (
+                _full_name(r_user) if r_user else ((rr.chat.title if rr.chat else "") or "")
+            )
+            reply_text = (rr.text or rr.caption or "").strip()
+            if not reply_text:
+                reply_media_icon = _media_icon(rr)
+                reply_text = _media_label(rr).split(" ", 1)[-1] if _media_label(rr) else ""
+
     name = _full_name(user)
     username = f"@{user.username}" if user and getattr(user, "username", None) else ""
     avatar = await _fetch_avatar_bytes(context.bot, user.id if user else 0)
     solicitante = update.effective_user
     webp = render_quote(
         name, username, text, avatar_bytes=avatar,
+        user_id=user.id if user else 0,
+        entities=entidades,
+        reply_name=reply_name, reply_text=reply_text,
+        reply_media_icon=reply_media_icon,
+        media_bytes=media_bytes, forward_label=forward_label,
     )
     qid = save_quote(msg.chat_id, user.id if user else 0, name, username, text)
     # La cita también queda guardada en el pack de citas del grupo.
