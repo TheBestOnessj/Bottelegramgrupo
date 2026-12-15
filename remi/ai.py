@@ -1,26 +1,23 @@
-"""IA gratis para Remi — sin coste y sin configuración obligatoria.
+"""IA para Remi — cadena de proveedores con autodetección.
 
-Cadena de proveedores (se usa el primero que funcione):
+1. **Groq** (si hay clave): los modelos cambian con el tiempo, así que el bot
+   DESCUBRE en caliente los modelos disponibles de la cuenta (endpoint
+   /openai/v1/models) y prueba del más barato al más caro hasta que uno
+   responda. Nada de nombres fijos que caduquen.
+2. **OpenRouter** (si hay clave): modelos ``:free``.
+3. **Pollinations.ai**: gratis y sin clave, con modelos válidos actuales y
+   aviso cuando alcanza el límite gratuito (~1 respuesta cada 45 s).
 
-1. Si hay claves gratuitas configuradas, se usan primero (más estables):
-   - Groq (https://console.groq.com) con Llama 3.3 70B.
-   - OpenRouter con modelos ``:free``.
-   Las claves se leen de las variables de entorno GROQ_API_KEY /
-   OPENROUTER_API_KEY, o de los archivos locales ``groq_key.txt`` /
-   ``openrouter_key.txt`` (al lado de bot.py y añadidos a .gitignore).
-   ⚠️  NUNCA escribas una clave dentro del código: el repositorio es público
-   y cualquiera podría usar tu cuota.
-2. Si no hay claves, se usa **Pollinations.ai**: gratis, sin clave y sin
-   registro (texto tipo GPT e imágenes).
-
-Con esto el bot tiene IA funcionando sin gastar nada: basta con no configurar
-ninguna clave, o con añadir una (gratis) si se quiere más calidad.
+Las claves se leen de las variables de entorno GROQ_API_KEY /
+OPENROUTER_API_KEY o de los archivos locales ``groq_key.txt`` /
+``openrouter_key.txt`` (al lado de bot.py, en .gitignore).
+⚠️  NUNCA escribas una clave dentro del código: el repositorio es público.
 """
 from __future__ import annotations
 
 import logging
 import os
-from typing import List, Optional
+from typing import List, Optional, Tuple
 from urllib.parse import quote
 
 import aiohttp
@@ -28,6 +25,20 @@ import aiohttp
 logger = logging.getLogger("remi")
 
 TIMEOUT = aiohttp.ClientTimeout(total=50)
+
+GROQ_CHAT_URL = "https://api.groq.com/openai/v1/chat/completions"
+GROQ_LIST_URL = "https://api.groq.com/openai/v1/models"
+# Preferencia: lo barato primero (los Llama pasaron a plan Enterprise y ya no
+# están en el plan de desarrollador; la lista se descubre igualmente).
+GROQ_PREFERIDOS = [
+    "openai/gpt-oss-20b",
+    "openai/gpt-oss-120b",
+    "qwen/qwen3.8-27b",
+    "llama-3.3-70b-versatile",
+    "llama-3.1-8b-instant",
+]
+# Modelos de Pollinations que siguen activos (el alias por defecto está roto).
+POLLINATIONS_MODELOS = ["mistral", "deepseek", "openai-large", "searchgpt"]
 
 
 def _load_key(env_name: str, file_name: str) -> str:
@@ -60,13 +71,14 @@ def _load_key(env_name: str, file_name: str) -> str:
 GROQ_API_KEY = _load_key("GROQ_API_KEY", "groq_key.txt")
 OPENROUTER_API_KEY = _load_key("OPENROUTER_API_KEY", "openrouter_key.txt")
 
-GROQ_MODELS = ["llama-3.3-70b-versatile", "llama-3.1-8b-instant"]
-OPENROUTER_MODEL = "meta-llama/llama-3.3-70b-instruct:free"
-
 if GROQ_API_KEY:
     logger.info("IA: clave de Groq cargada ✓")
 if OPENROUTER_API_KEY:
     logger.info("IA: clave de OpenRouter cargada ✓")
+
+# Modelo de Groq que funcionó la última vez (se recuerda para no probar de más).
+_groq_modelo_ok: Optional[str] = None
+_groq_modelos_cache: Optional[List[str]] = None
 
 
 class AIFailure(Exception):
@@ -77,6 +89,11 @@ def _clean(text: str) -> str:
     return (text or "").strip()
 
 
+def con_clave() -> bool:
+    """¿Hay algún proveedor con clave configurada?"""
+    return bool(GROQ_API_KEY or OPENROUTER_API_KEY)
+
+
 async def _chat_completion(
     session: aiohttp.ClientSession,
     url: str,
@@ -85,14 +102,11 @@ async def _chat_completion(
     prompt: str,
     system: str,
     max_tokens: int,
-    extra_headers: Optional[dict] = None,
 ) -> str:
     """Llamada estilo OpenAI (la entienden Groq, OpenRouter y Pollinations)."""
     headers = {"Content-Type": "application/json"}
     if api_key:
         headers["Authorization"] = f"Bearer {api_key}"
-    if extra_headers:
-        headers.update(extra_headers)
     messages: List[dict] = []
     if system:
         messages.append({"role": "system", "content": system})
@@ -104,9 +118,9 @@ async def _chat_completion(
         "temperature": 0.7,
     }
     async with session.post(url, json=payload, headers=headers, timeout=TIMEOUT) as resp:
+        body = await resp.text()
         if resp.status != 200:
-            body = (await resp.text())[:200]
-            raise AIFailure(f"{url.split('/')[2]} respondió HTTP {resp.status}: {body}")
+            raise AIFailure(f"{url.split('/')[2]} HTTP {resp.status}: {body[:180]}")
         data = await resp.json(content_type=None)
     choices = data.get("choices") or []
     if not choices:
@@ -114,38 +128,117 @@ async def _chat_completion(
     return _clean((choices[0].get("message") or {}).get("content", ""))
 
 
+async def _modelos_groq(session: aiohttp.ClientSession) -> List[str]:
+    """Modelos de chat de la cuenta de Groq (descubiertos en caliente)."""
+    global _groq_modelos_cache
+    if _groq_modelos_cache:
+        return _groq_modelos_cache
+    ids: List[str] = []
+    try:
+        async with session.get(
+            GROQ_LIST_URL,
+            headers={"Authorization": f"Bearer {GROQ_API_KEY}"},
+            timeout=TIMEOUT,
+        ) as resp:
+            if resp.status == 200:
+                data = await resp.json(content_type=None)
+                ids = [m.get("id", "") for m in (data.get("data") or []) if m.get("id")]
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("No pude listar los modelos de Groq: %s", exc)
+    excluir = ("whisper", "prompt-guard", "guard", "safeguard", "orpheus", "tts", "stt")
+    ids = [i for i in ids if not any(x in i.lower() for x in excluir)]
+    orden = [m for m in GROQ_PREFERIDOS if m in ids]
+    orden += [i for i in ids if i not in orden]
+    if not orden:
+        orden = list(GROQ_PREFERIDOS)
+    _groq_modelos_cache = orden
+    return orden
+
+
+async def _ask_groq(
+    session: aiohttp.ClientSession, prompt: str, system: str, max_tokens: int
+) -> Tuple[str, str]:
+    """Prueba los modelos de Groq hasta que uno responda. Devuelve (modelo, texto)."""
+    global _groq_modelo_ok
+    modelos = await _modelos_groq(session)
+    if _groq_modelo_ok:
+        modelos = [_groq_modelo_ok] + [m for m in modelos if m != _groq_modelo_ok]
+    fallos: List[str] = []
+    for modelo in modelos[:6]:
+        try:
+            texto = await _chat_completion(
+                session, GROQ_CHAT_URL, GROQ_API_KEY, modelo, prompt, system, max_tokens
+            )
+            if texto:
+                _groq_modelo_ok = modelo
+                return modelo, texto
+        except Exception as exc:  # noqa: BLE001
+            fallos.append(f"{modelo}: {exc}")
+            logger.warning("Groq (%s) falló: %s", modelo, exc)
+    raise AIFailure("; ".join(fallos) or "Groq no tiene modelos de chat disponibles")
+
+
+async def test_groq() -> str:
+    """Prueba Groq en real. Devuelve el nombre del modelo que responde."""
+    if not GROQ_API_KEY:
+        raise AIFailure("sin clave de Groq (variable GROQ_API_KEY)")
+    async with aiohttp.ClientSession() as session:
+        modelo, _texto = await _ask_groq(session, "responde solo: ok", "", 16)
+    return modelo
+
+
+async def _ask_openrouter(
+    session: aiohttp.ClientSession, prompt: str, system: str, max_tokens: int
+) -> str:
+    return await _chat_completion(
+        session,
+        "https://openrouter.ai/api/v1/chat/completions",
+        OPENROUTER_API_KEY,
+        "meta-llama/llama-3.3-70b-instruct:free",
+        prompt,
+        system,
+        max_tokens,
+    )
+
+
 async def _ask_pollinations(
     session: aiohttp.ClientSession, prompt: str, system: str, max_tokens: int
 ) -> str:
-    # 1) Endpoint OpenAI-compatible (sin clave).
-    try:
-        texto = await _chat_completion(
-            session,
-            "https://text.pollinations.ai/openai",
-            "",
-            "openai",
-            prompt,
-            system,
-            max_tokens,
-        )
-        if texto:
-            return texto
-    except AIFailure:
-        raise
-    except Exception as exc:  # noqa: BLE001 — se intenta la vía simple
-        logger.warning("Pollinations (openai) falló: %s", exc)
+    fallos: List[str] = []
+    # 1) Endpoint OpenAI-compatible con modelos VÁLIDOS (el alias por defecto
+    #    de Pollinations está roto a fecha de hoy).
+    for modelo in POLLINATIONS_MODELOS:
+        try:
+            texto = await _chat_completion(
+                session,
+                "https://text.pollinations.ai/openai",
+                "",
+                modelo,
+                prompt,
+                system,
+                max_tokens,
+            )
+            if texto:
+                return texto
+        except Exception as exc:  # noqa: BLE001
+            fallos.append(f"{modelo}: {exc}")
+            if "402" in str(exc):
+                # Límite gratuito (~1 respuesta / 45 s por red): no insistas más.
+                break
     # 2) Vía simple: GET directo que devuelve texto plano.
-    url = f"https://text.pollinations.ai/{quote(prompt[:2000])}"
-    params = {"model": "openai"}
-    if system:
-        params["system"] = system[:500]
-    async with session.get(url, params=params, timeout=TIMEOUT) as resp:
-        if resp.status != 200:
-            raise AIFailure(f"pollinations.ai respondió HTTP {resp.status}")
-        texto = _clean(await resp.text())
-    if not texto:
-        raise AIFailure("pollinations.ai devolvió una respuesta vacía")
-    return texto
+    try:
+        url = f"https://text.pollinations.ai/{quote(prompt[:2000])}"
+        params = {"model": POLLINATIONS_MODELOS[0]}
+        if system:
+            params["system"] = system[:500]
+        async with session.get(url, params=params, timeout=TIMEOUT) as resp:
+            texto = _clean(await resp.text()) if resp.status == 200 else ""
+            if texto and "free limit" not in texto.lower():
+                return texto
+            fallos.append(f"get: HTTP {resp.status}")
+    except Exception as exc:  # noqa: BLE001
+        fallos.append(f"get: {exc}")
+    raise AIFailure(" | ".join(fallos)[:400] or "pollinations.ai sin respuesta")
 
 
 async def ask_ai(prompt: str, system: str = "", max_tokens: int = 800) -> str:
@@ -155,48 +248,29 @@ async def ask_ai(prompt: str, system: str = "", max_tokens: int = 800) -> str:
         raise AIFailure("pregunta vacía")
     fallos: List[str] = []
     async with aiohttp.ClientSession() as session:
-        # 1) Claves gratuitas configuradas (si las hay).
+        # 1) Groq (con clave): modelos descubiertos en caliente.
         if GROQ_API_KEY:
-            for modelo in GROQ_MODELS:
-                try:
-                    texto = await _chat_completion(
-                        session,
-                        "https://api.groq.com/openai/v1/chat/completions",
-                        GROQ_API_KEY,
-                        modelo,
-                        prompt,
-                        system,
-                        max_tokens,
-                    )
-                    if texto:
-                        return texto
-                except Exception as exc:  # noqa: BLE001
-                    fallos.append(f"groq/{modelo}: {exc}")
-                    logger.warning("Groq (%s) falló: %s", modelo, exc)
+            try:
+                _modelo, texto = await _ask_groq(session, prompt, system, max_tokens)
+                if texto:
+                    return texto
+            except Exception as exc:  # noqa: BLE001
+                fallos.append(f"groq: {exc}")
+        # 2) OpenRouter (con clave).
         if OPENROUTER_API_KEY:
             try:
-                texto = await _chat_completion(
-                    session,
-                    "https://openrouter.ai/api/v1/chat/completions",
-                    OPENROUTER_API_KEY,
-                    OPENROUTER_MODEL,
-                    prompt,
-                    system,
-                    max_tokens,
-                )
+                texto = await _ask_openrouter(session, prompt, system, max_tokens)
                 if texto:
                     return texto
             except Exception as exc:  # noqa: BLE001
                 fallos.append(f"openrouter: {exc}")
-                logger.warning("OpenRouter falló: %s", exc)
-        # 2) Pollinations: gratis y sin clave (siempre disponible como respaldo).
+        # 3) Pollinations: gratis y sin clave.
         try:
             texto = await _ask_pollinations(session, prompt, system, max_tokens)
             if texto:
                 return texto
         except Exception as exc:  # noqa: BLE001
             fallos.append(f"pollinations: {exc}")
-            logger.warning("Pollinations falló: %s", exc)
     raise AIFailure("; ".join(fallos) or "sin proveedores de IA")
 
 

@@ -10707,19 +10707,13 @@ async def cmd_iaestado(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
         return
     lineas = ["🤖 <b>Estado de la IA de Remi</b>", ""]
     if _ai_mod.GROQ_API_KEY:
-        # Prueba REAL contra Groq: así se detectan claves inválidas o caducadas.
+        # Prueba REAL contra Groq (modelos autodetectados): así se ve al momento
+        # si la clave es válida y qué modelo está respondiendo.
         try:
-            async with aiohttp.ClientSession() as session:
-                await _ai_mod._chat_completion(
-                    session,
-                    "https://api.groq.com/openai/v1/chat/completions",
-                    _ai_mod.GROQ_API_KEY,
-                    _ai_mod.GROQ_MODELS[0],
-                    "responde solo: ok",
-                    "",
-                    5,
-                )
-            lineas.append("🟢 <b>Groq</b>: clave configurada y funcionando")
+            modelo = await _ai_mod.test_groq()
+            lineas.append(
+                f"🟢 <b>Groq</b>: funcionando con <code>{html.escape(modelo)}</code>"
+            )
         except Exception as exc:  # noqa: BLE001
             lineas.append("🔴 <b>Groq</b>: hay clave pero <b>no funciona</b>")
             lineas.append(f"<i>{html.escape(str(exc)[:150])}</i>")
@@ -10729,7 +10723,9 @@ async def cmd_iaestado(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
         lineas.append("🟢 <b>OpenRouter</b>: clave configurada")
     else:
         lineas.append("⚪ <b>OpenRouter</b>: sin clave (opcional)")
-    lineas.append("🟢 <b>Pollinations</b>: activo siempre (gratis, sin clave)")
+    lineas.append(
+        "🟢 <b>Pollinations</b>: activo (gratis, sin clave; ~1 respuesta cada 45 s)"
+    )
     lineas.append("")
     try:
         respuesta = await _ai_mod.ask_ai(
