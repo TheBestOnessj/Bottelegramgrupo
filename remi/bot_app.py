@@ -751,7 +751,6 @@ MODULES: Dict[str, Dict[str, Any]] = {
             ("/ia <pregunta>", "Pregunta directa a la IA (también sabe los comandos)."),
             ("/imagen <descripción>", "Genera una imagen con IA a partir del texto."),
             ("/chatbot on|off", "Admins: enciende/apaga las respuestas automáticas."),
-            ("/iaestado", "Comprueba qué IA está configurada y si responde."),
         ],
         "examples": "oye Remi, ¿qué hace /banear?\n/ia ¿cómo pongo bienvenidas?\n/imagen un gato astronauta en la luna",
     },
@@ -787,6 +786,7 @@ MODULES: Dict[str, Dict[str, Any]] = {
             ("/uso [grupo]", "Desglose de un grupo: por número de /grupos, por ID, por @username o por una parte de su nombre."),
             ("/broadcast [texto]", "Envía un anuncio a todos los grupos del bot."),
             ("/errores", "Últimos errores internos del bot, para depurar sin abrir los logs del servidor."),
+            ("/iaestado", "Comprueba qué IA está configurada y si responde (solo equipo)."),
             ("/ping", "Latencia del bot con la API de Telegram y con la base de datos."),
         ],
         "examples": "/uso\n/uso soporte\n/broadcast Mañana llega una actualización 🚀",
@@ -8989,6 +8989,47 @@ async def _falta_permiso_invitar(bot, chat_id: int) -> str:
     return _SIN_ADMIN_SOLUCION
 
 
+# Textos de error de Telegram que significan «el problema es del BOT / permisos»…
+_ERRORES_PERMISO = (
+    "not enough rights", "chat_admin_required", "chat admin required",
+)
+# …y estos significan «la cuenta del solicitante ya no existe / la solicitud
+# caducó»: se descartan y el lote SIGUE con el resto.
+_ERRORES_CUENTA = (
+    "user_id_invalid", "user not found", "user is deactivated", "user deleted",
+    "peer_id_invalid", "query is too old", "expired",
+)
+
+
+def _es_error_permiso(bajo: str) -> bool:
+    return any(t in bajo for t in _ERRORES_PERMISO)
+
+
+def _es_cuenta_muerta(bajo: str) -> bool:
+    return any(t in bajo for t in _ERRORES_CUENTA)
+
+
+async def _diagnostico_invitar(bot, chat_id: int) -> str:
+    """Qué permisos tengo según Telegram, para que el resumen se explique solo."""
+    try:
+        miembro = await bot.get_chat_member(chat_id, bot.id)
+    except Exception as exc:  # noqa: BLE001 — un fallo de diagnóstico no importa
+        return f"ℹ️ No pude comprobar mis permisos: <i>{html.escape(str(exc)[:120])}</i>"
+    etiqueta = {
+        "creator": "creador del grupo", "administrator": "administrador",
+        "member": "solo miembro", "left": "fuera del grupo",
+        "kicked": "expulsado", "restricted": "restringido",
+    }.get(getattr(miembro, "status", ""), "estado desconocido")
+    invit = getattr(miembro, "can_invite_users", None)
+    invit_txt = {True: "✅ activo", False: "❌ desactivado"}.get(
+        invit, "❓ sin datos"
+    )
+    return (
+        f"ℹ️ Según Telegram soy {etiqueta} y mi permiso «Invitar usuarios mediante "
+        f"enlaces» está: {invit_txt}."
+    )
+
+
 async def _apply_join_request(bot, chat_id: int, user_id: int, approve: bool) -> str:
     """Resuelve UNA solicitud y devuelve su resultado.
 
@@ -9014,11 +9055,23 @@ async def _apply_join_request(bot, chat_id: int, user_id: int, approve: bool) ->
             bajo = str(exc).lower()
             if "already_participant" in bajo or "already participant" in bajo:
                 return "ya_estaba"  # ya entró por otra vía
-            if "not enough rights" in bajo or "chat_admin_required" in bajo:
+            if _es_error_permiso(bajo):
                 return f"sin_permiso:{exc}"
-            return "caducada"  # solicitud retirada o caducada
+            if _es_cuenta_muerta(bajo):
+                return "caducada"  # cuenta borrada o solicitud ya inexistente
+            return f"error:{exc}"   # fallo SOLO de esta solicitud: no mata el lote
         except Forbidden as exc:
-            return f"sin_permiso:{exc}"
+            # Ojo: un Forbidden NO siempre es falta de permiso del BOT. Muchas
+            # veces es la cuenta del solicitante la que ya no existe (borrada o
+            # baneada por Telegram), algo muy común en oleadas de spam. Antes
+            # todo Forbidden abortaba el lote entero diciendo «sin permiso» y
+            # por eso /aceptar_todas fallaba con los permisos bien puestos.
+            bajo = str(exc).lower()
+            if _es_error_permiso(bajo) or (
+                "bot" in bajo and ("kicked" in bajo or "not a member" in bajo)
+            ):
+                return f"sin_permiso:{exc}"
+            return f"error:{exc}"
         except TelegramError as exc:
             return f"error:{exc}"
         except Exception as exc:  # noqa: BLE001 — una solicitud rara no mata el lote
@@ -9043,6 +9096,9 @@ async def _process_join_requests(
     ya_dentro = 0
     caducadas = 0
     fallos: List[str] = []
+    detalles: List[str] = []      # motivos reales de Telegram (para el resumen)
+    seguidos_permiso = 0          # permiso fallando SEGUIDO → sí es sistemático
+    motivo_permiso = ""
     abortado = ""
     inicio = time.time()
     progreso = _join_progress.setdefault(chat.id, {"total": total, "hechas": 0})
@@ -9084,19 +9140,28 @@ async def _process_join_requests(
                 name = html.escape(str(row.get("user_name") or user_id))
                 if resultado == "ok":
                     ok += 1
+                    seguidos_permiso = 0
                     resueltas.append((user_id, estado))
                 elif resultado == "ya_estaba":
                     ya_dentro += 1
+                    seguidos_permiso = 0
                     resueltas.append((user_id, "approved"))
                 elif resultado == "caducada":
                     caducadas += 1
+                    seguidos_permiso = 0
                     resueltas.append((user_id, "stale"))
                 elif resultado.startswith("sin_permiso"):
-                    # Sin el permiso «invitar usuarios» no puedo aprobar ninguna:
-                    # se dejan pendientes y se corta el lote.
-                    abortado = resultado.split(":", 1)[1]
+                    # Problema del BOT (permisos), no de esta solicitud: queda
+                    # pendiente. Solo se corta el lote si es sistemático (varias
+                    # seguidas); si es un caso suelto, se salta y se sigue.
+                    seguidos_permiso += 1
+                    motivo_permiso = resultado.split(":", 1)[1]
                 else:
+                    seguidos_permiso = 0
                     fallos.append(name)
+                    detalle = resultado.split(":", 1)[1] if ":" in resultado else resultado
+                    if len(detalles) < 3 and detalle not in detalles:
+                        detalles.append(detalle)
                     logger.warning(
                         "No pude %s la solicitud de %s en %s: %s",
                         verbo, user_id, chat.id, resultado,
@@ -9104,7 +9169,8 @@ async def _process_join_requests(
             _marcar(resueltas)
             progreso["hechas"] = min(inicio_tanda + len(tanda), total)
 
-            if abortado:
+            if seguidos_permiso >= 5:  # sistemático: seguir solo gastaría llamadas
+                abortado = motivo_permiso
                 break
             await asyncio.sleep(JOIN_REQUEST_CHUNK_PAUSE)
     except Exception as exc:  # noqa: BLE001 — el resumen se manda SIEMPRE
@@ -9112,20 +9178,41 @@ async def _process_join_requests(
         logger.exception("Lote de solicitudes de %s interrumpido: %s", chat.id, exc)
 
     icono = "✅" if approve else "👢"
-    # Resumen del lote en un solo mensaje: cuántas se resolvieron, cuántas no
-    # y (si faltó el permiso) cómo arreglarlo.
+    # Resumen del lote en un solo mensaje: cuántas se resolvieron y por qué no
+    # el resto, con el motivo REAL de Telegram (no etiquetas genéricas).
     lineas = [
         f"{icono} Se {'aceptaron' if approve else 'rechazaron'} {ok} solicitudes de unión"
     ]
-    procesadas = ok + ya_dentro + caducadas + len(fallos)
-    otros = len(fallos) + caducadas + max(0, total - procesadas)
-    if otros:
+    if ya_dentro:
+        lineas.append(f"ℹ️ {ya_dentro} ya estaban dentro del grupo.")
+    resto = total - ok - ya_dentro
+    if resto:
         lineas.append(
-            f"⚠️ No se pudieron {'aceptar' if approve else 'rechazar'} {otros}"
+            f"⚠️ No se pudieron {'aceptar' if approve else 'rechazar'} {resto}."
         )
+    if caducadas:
+        lineas.append(
+            f"🗑️ {caducadas} eran cuentas borradas o solicitudes caducadas "
+            "(descartadas; no se pueden aceptar)."
+        )
+    if fallos:
+        lineas.append(
+            f"❌ {len(fallos)} fallaron por otros motivos (quedan pendientes)."
+        )
+    if detalles:
+        lineas.append("<i>Detalle: " + " · ".join(html.escape(d) for d in detalles) + "</i>")
     if abortado:
-        lineas.append(_SIN_PERMISO_SOLUCION)
+        lineas.append(
+            "🔑 <b>Se detuvo el lote</b>: Telegram rechaza las aprobaciones por un "
+            "problema de permisos.\n"
+            "👉 Comprueba que sigo siendo administrador con "
+            "<b>«Invitar usuarios mediante enlaces»</b> y repite "
+            "<code>/aceptar_todas</code>; lo pendiente queda <b>guardado</b>."
+        )
         lineas.append(f"<i>Detalle de Telegram: {html.escape(abortado)}</i>")
+        diag = await _diagnostico_invitar(bot, chat.id)
+        if diag:
+            lineas.append(diag)
     # Único mensaje de todo el lote y con reintentos/respaldo: llegar al chat SÍ o SÍ.
     await safe_reply_html(msg, "\n".join(lineas), chat=chat, bot=bot)
     logger.info(
@@ -11144,8 +11231,12 @@ async def cmd_chatbot(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
     )
 
 
+@dev_only
 async def cmd_iaestado(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    """/iaestado — qué proveedor de IA hay configurado y si responde (prueba real)."""
+    """/iaestado — qué proveedor de IA hay configurado y si responde (SOLO equipo).
+
+    Va con @dev_only a propósito: revela qué proveedores y modelos hay montados
+    y eso no es información para la gente del grupo."""
     from remi import ai as _ai_mod
 
     msg = update.effective_message
