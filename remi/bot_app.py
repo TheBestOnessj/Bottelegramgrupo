@@ -9408,20 +9408,20 @@ async def _aviso_progreso(ack, gerundio: str, hechas: int, total: int) -> None:
 
 
 async def _process_join_requests(
-    chat, bot, rows: List[Dict[str, Any]], approve: bool, msg, ack=None
+    chat, bot, rows: List[Dict[str, Any]], approve: bool, msg, ack=None,
+    total_pending: Optional[int] = None,
 ) -> None:
     """Resuelve las solicitudes una a una y deja el resumen al final.
 
-    Van de la más reciente a la más antigua y con una pausa entre llamadas:
-    Telegram limita mucho estas acciones y, si se lanzan todas de golpe,
-    contesta con un «flood» que deja el lote parado varios minutos (era lo que
-    hacía que /aceptar_todas tardara media vida en arrancar).
+    Van de la más antigua a la más reciente para que ninguna solicitud quede
+    postergada indefinidamente. Se carga como máximo un lote de 250 registros
+    y se aplica una pausa entre llamadas para respetar los límites de Telegram.
 
     Las solicitudes que Telegram dice que ya no existen se marcan como
     caducadas: así se aceptan las que de verdad hay y el recuento de
     /solicitudes se queda limpio (antes se quedaban contadas para siempre).
     """
-    total = len(rows)
+    total = max(len(rows), int(total_pending or 0))
     estado = "approved" if approve else "declined"
     verbo = "aprobar" if approve else "rechazar"
     gerundio = "aprobando" if approve else "rechazando"
@@ -9465,7 +9465,7 @@ async def _process_join_requests(
     error_lote = ""
     resueltas: List[Tuple[int, str]] = []
     pausa = JOIN_REQUEST_DELAY
-    por_lote = min(total, JOIN_REQUEST_MAX_ROWS)
+    por_lote = min(len(rows), JOIN_REQUEST_MAX_ROWS)
     try:
         for row in rows[:por_lote]:
             resultado = await _apply_join_request(bot, chat.id, row["user_id"], approve)
@@ -9647,11 +9647,19 @@ async def _start_join_batch(
             "DELETE FROM join_requests WHERE status != 'pending' AND requested_at < %s",
             (int(time.time()) - JOIN_REQUEST_CLEAN_DAYS * 24 * 3600,),
         )
+        pendientes_row = await asyncio.to_thread(
+            db.fetchone,
+            "SELECT COUNT(*) AS n FROM join_requests "
+            "WHERE chat_id = %s AND status = 'pending'",
+            (chat.id,),
+        )
+        total_pending = int((pendientes_row or {}).get("n") or 0)
         rows = await asyncio.to_thread(
             db.fetchall,
             "SELECT user_id, user_name FROM join_requests "
-            "WHERE chat_id = %s AND status = 'pending' ORDER BY requested_at DESC",
-            (chat.id,),
+            "WHERE chat_id = %s AND status = 'pending' "
+            "ORDER BY requested_at ASC, user_id ASC LIMIT %s",
+            (chat.id, JOIN_REQUEST_MAX_ROWS),
         )
         if not rows:
             await reply_html(
@@ -9674,8 +9682,9 @@ async def _start_join_batch(
         ack = None
         texto_ack = (
             "⏳ <b>Procesando las solicitudes de unión…</b>\n"
-            f"<i>Empiezo ya mismo ({len(rows)} registros, las más recientes "
-            "primero). Te aviso aquí mismo con el resumen.</i>"
+            f"<i>Empiezo ya mismo: revisaré hasta {len(rows)} de "
+            f"{total_pending} solicitudes, empezando por las más antiguas. "
+            "Te aviso aquí mismo con el resumen.</i>"
         )
         try:
             ack = await context.bot.send_message(
@@ -9694,12 +9703,15 @@ async def _start_join_batch(
                 ack = None
 
         progreso = _join_progress.setdefault(
-            chat.id, {"total": len(rows), "hechas": 0}
+            chat.id, {"total": total_pending, "hechas": 0}
         )
-        progreso["total"] = len(rows)
+        progreso["total"] = total_pending
         progreso["hechas"] = 0
         tarea = asyncio.create_task(
-            _process_join_requests(chat, context.bot, rows, approve, msg, ack=ack)
+            _process_join_requests(
+                chat, context.bot, rows, approve, msg, ack=ack,
+                total_pending=total_pending,
+            )
         )
         _join_batches[chat.id] = tarea
 
@@ -11817,14 +11829,20 @@ async def cmd_announce(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
             parse_mode=ParseMode.HTML,
         )
         return
-    if time.time() - _last_announce.get(chat.id, 0) < ANNOUNCE_COOLDOWN and not await is_user_admin(
-        update, context
-    ):
-        await msg.reply_text("⏳ Espera unos minutos entre anuncios.")
+    ahora = time.time()
+    ultimo = _last_announce.get(chat.id, 0)
+    transcurrido = ahora - ultimo
+    if transcurrido < ANNOUNCE_COOLDOWN:
+        faltan = max(1, int((ANNOUNCE_COOLDOWN - transcurrido + 59) // 60))
+        await msg.reply_text(
+            f"⏳ Espera {faltan} minuto(s) antes de publicar otro anuncio."
+        )
         return
-    _last_announce[chat.id] = time.time()
+    _last_announce[chat.id] = ahora
+    _trim_cache(_last_announce, _SETTINGS_CACHE_MAX)
     await reply_html(msg, f"📢 <b>Anuncio</b>\n\n{html.escape(texto)[:2500]}")
-    users = db.fetchall(
+    users = await asyncio.to_thread(
+        db.fetchall,
         "SELECT user_id FROM stats WHERE chat_id = %s ORDER BY messages DESC LIMIT 60",
         (chat.id,),
     )
