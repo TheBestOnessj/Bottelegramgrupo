@@ -1,6 +1,6 @@
 # Política de Privacidad — Remi
 
-**Última actualización:** 11 de diciembre de 2026
+**Última actualización:** 21 de diciembre de 2026
 
 Remi ("el bot") es un bot de Telegram para administración y moderación de grupos.
 Esta política explica qué datos se tratan, para qué, y cómo puedes ejercer tus derechos.
@@ -24,6 +24,7 @@ El bot solo recoge la información estrictamente necesaria para funcionar:
 | Estadísticas de uso | Comandos ejecutados, actividad del grupo, número de miembros | Paneles de estadísticas y mejoras |
 | Feedback | Mensajes enviados voluntariamente con `/feedback`, `/sugerir` o `/bug` | Atender reportes y sugerencias |
 | Contenido creado por administradores | Reglas, notas, filtros, citas/stickers guardados | Mostrarlos en el grupo correspondiente |
+| Funciones sociales y de acceso | Matrimonios y propuestas, karma/reputación, estados AFK (motivo y media opcional), solicitudes de unión y caché de `@usernames` | Ejecutar los comandos sociales y de gestión del grupo |
 
 ## 3. Datos que NO tratamos
 
@@ -37,12 +38,13 @@ El bot solo recoge la información estrictamente necesaria para funcionar:
 
 - **Traducción automática:** cuando un chat tiene configurado un idioma, los textos del bot pueden enviarse a servicios de traducción de terceros (Google Translate / MyMemory) para traducirlos. Estos servicios aplican sus propias políticas de privacidad.
 - **Almacenamiento:** los datos se guardan en la base de datos (PostgreSQL) del servidor que aloja el bot, o en SQLite local cuando no hay base de datos configurada.
+- **Proveedores de IA:** cuando se usan funciones de inteligencia artificial o generación de imágenes, los prompts/mensajes pueden enviarse a servicios externos según las claves configuradas (**Gemini**, **Cerebras**, **OpenRouter**, **Groq** y/o **Pollinations**). Estos servicios aplican sus propias políticas de privacidad.
 - **Telegram:** el bot opera a través de la API de Bot de Telegram; aplica la política de privacidad de Telegram.
 
 ## 5. Conservación
 
 - Los datos se conservan mientras el grupo siga usando el bot.
-- Los administradores pueden borrar datos de su grupo en cualquier momento con `/limpiar_bd`.
+- Los administradores pueden borrar los registros del grupo (advertencias, estadísticas, actividad, filtros, notas, verificaciones, feedback, comandos desactivados, bloqueos, lista negra, citas/votos/pack, AFK solicitudes de unión y karma) en cualquier momento con `/limpiar_bd`.
 - Si el bot es expulsado de un grupo, los datos del grupo pueden eliminarse a petición del administrador.
 
 ## 6. Tus derechos
