@@ -7,16 +7,14 @@ import hashlib
 import html
 import io
 import json
-import logging
 import os
 import random
 import re
-import shutil
-import tempfile
 import time
 import unicodedata
 import aiohttp
 import telegram
+from collections import deque
 from datetime import datetime, timedelta, timezone
 from functools import wraps
 from typing import Any, Dict, List, Optional, Tuple
@@ -50,7 +48,6 @@ except ImportError:
 from remi.config import (
     ANNOUNCE_URL,
     BAN_GIF_PATH,
-    DATABASE_URL,
     FEEDBACK_CHAT,
     PORT,
     SUDO_USERNAMES,
@@ -64,7 +61,7 @@ from remi.config import (
     logger,
 )
 from remi.database import db
-from remi.ai import AIFailure, ask_ai, generate_image
+from remi.ai import ask_ai, close_session as close_ai_session, generate_image
 
 STATUS_UPDATE_FILTER = getattr(filters.StatusUpdate, "ALL", None) or filters.StatusUpdate
 
@@ -210,18 +207,6 @@ def resolve_target(update: Update, context: ContextTypes.DEFAULT_TYPE) -> str:
 # 4. PERMISOS Y MODERACIÓN (ban / kick / mute / warn / reglas / bienvenida)
 # ==============================================================================
 
-# SUDO_USERS acepta IDs numéricos y/o @usuarios (los @ se resuelven al arrancar).
-_SUDO_TOKENS = [
-    x.strip()
-    for x in os.getenv("SUDO_USERS", "").replace(" ", "").split(",")
-    if x.strip()
-]
-SUDO_USERS: set = {
-    int(x) for x in _SUDO_TOKENS if x.lstrip("-").isdigit()
-}
-SUDO_USERNAMES: set = {
-    x.lstrip("@") for x in _SUDO_TOKENS if not x.lstrip("-").isdigit()
-}
 
 
 async def resolve_sudo_usernames(bot) -> None:
@@ -1475,14 +1460,15 @@ def build_welcome_text(first_name: Optional[str] = None) -> str:
         + "\n\n"
         + card(
             "📊 Estado del bot",
-            f"✅ Módulos disponibles: {disponibles} · 🔜 En desarrollo: {proximamente}",
+            f"✅ {disponibles} módulos activos  ·  🔜 {proximamente} en camino",
             mono=False,
         )
         + "\n\n"
         + card(
-            "✨ Funciones",
-            "Toca Funciones para explorar los módulos: cada uno te muestra "
-            "sus comandos y cómo usarlos.",
+            "⚡ Accesos rápidos",
+            "• /resumen — Resume la charla reciente con IA\n"
+            "• /karma · /topkarma — Reputación del grupo\n"
+            "• /limpiar_bd — Limpia registros del grupo",
             mono=False,
         )
         + "\n\n"
@@ -1523,43 +1509,70 @@ def build_start_keyboard(username: Optional[str] = None) -> InlineKeyboardMarkup
             )
         ],
         [
-            InlineKeyboardButton("🛠 Soporte", url=SUPPORT_URL),
+            InlineKeyboardButton("✨ Funciones", callback_data="funcs:0"),
             InlineKeyboardButton("❓ FAQ", callback_data="mod:0:FAQ"),
         ],
     ]
     if ANNOUNCE_URL:
-        rows.append([InlineKeyboardButton("📢 Anuncios", url=ANNOUNCE_URL)])
-    rows.append([InlineKeyboardButton("✨ Ver funciones", callback_data="funcs:0")])
-    rows.append([InlineKeyboardButton("🔒 Privacidad", callback_data="privacidad")])
+        rows.append(
+            [
+                InlineKeyboardButton("🛠 Soporte", url=SUPPORT_URL),
+                InlineKeyboardButton("📢 Anuncios", url=ANNOUNCE_URL),
+            ]
+        )
+        rows.append([InlineKeyboardButton("🔒 Privacidad", callback_data="privacidad")])
+    else:
+        rows.append(
+            [
+                InlineKeyboardButton("🛠 Soporte", url=SUPPORT_URL),
+                InlineKeyboardButton("🔒 Privacidad", callback_data="privacidad"),
+            ]
+        )
     return InlineKeyboardMarkup(rows)
 
 
 def build_privacy_text() -> str:
-    from remi.help_cards import footer, header
+    from remi.help_cards import card, footer, header
 
     return (
         header("POLÍTICA DE PRIVACIDAD", "Remi")
         + "\n\n"
         + "<i>Remi solo guarda lo necesario para moderar y funcionar.</i>\n\n"
-        + "<b>📋 Datos que tratamos</b>\n"
-        "• IDs de chats y de usuarios, @usernames y nombres visibles\n"
-        "• Configuración del grupo: idioma, reglas, bienvenida, filtros, notas y bloqueos\n"
-        "• Advertencias, sanciones y verificaciones (captcha)\n"
-        "• Estadísticas de uso: comandos ejecutados y actividad del grupo\n"
-        "• Los mensajes que envías con <code>/feedback</code>\n\n"
-        + "<b>🚫 Qué NO hacemos</b>\n"
-        "• No pedimos ni guardamos contraseñas ni datos de pago\n"
-        "• No vendemos ni cedemos tus datos a terceros\n"
-        "• No guardamos fotos de perfil (se muestran solo en el momento)\n"
-        "• No está dirigido a menores de 13 años (normas de Telegram)\n\n"
-        + "<b>🌐 Servicios externos</b>\n"
-        "• Traducción automática: los textos pasan por Google Translate / MyMemory\n"
-        "• Almacenamiento: base de datos del servidor que aloja el bot\n\n"
-        + "<b>🗑️ Tus derechos</b>\n"
-        "• Puedes pedir la eliminación de tus datos en <b>🛠 Soporte</b>\n"
-        "• <code>/limpiar_bd</code> borra los datos de un grupo\n\n"
-        + "<b>👤 Responsable:</b> TheBestOne · contacto: <b>🛠 Soporte</b>\n"
-        "<i>Última actualización: 11 de diciembre de 2026</i>\n\n"
+        + card(
+            "📋 Datos que tratamos",
+            "• IDs de chats/usuarios, @usernames y nombres visibles\n"
+            "• Configuración, filtros, notas, bloqueos y lista negra\n"
+            "• Advertencias, sanciones, verificaciones y federaciones\n"
+            "• Actividad, karma, matrimonios, AFK y solicitudes de unión\n"
+            "• Mensajes enviados con /feedback, /sugerir o /bug",
+            mono=False,
+        )
+        + "\n\n"
+        + card(
+            "🚫 Qué NO hacemos",
+            "• No pedimos ni guardamos contraseñas ni datos de pago\n"
+            "• No vendemos ni cedemos tus datos a terceros\n"
+            "• El búfer de /resumen solo vive en memoria (no se guarda en BD)\n"
+            "• No guardamos fotos de perfil ni está dirigido a menores de 13 años",
+            mono=False,
+        )
+        + "\n\n"
+        + card(
+            "🌐 Servicios externos",
+            "• Traducción: Google Translate / MyMemory\n"
+            "• IA: Gemini, Cerebras, OpenRouter, Groq y/o Pollinations\n"
+            "• Almacenamiento: PostgreSQL o SQLite local del servidor",
+            mono=False,
+        )
+        + "\n\n"
+        + card(
+            "🗑️ Tus derechos",
+            "• Usa /limpiar_bd para borrar los registros de tu grupo\n"
+            "• Para acceso o eliminación personal, escribe en Soporte\n"
+            "• Responsable: TheBestOne · Actualizado: 21 de diciembre de 2026",
+            mono=False,
+        )
+        + "\n\n"
         + footer()
     )
 
@@ -1659,7 +1672,7 @@ async def cmd_start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         except Exception as exc:
             logger.warning("No se pudo enviar %s como video: %s", WELCOME_VIDEO_PATH, exc)
 
-    if WELCOME_GIF_PATH and os.path.exists(WELCOME_GIF_PATH):
+    if WELCOME_GIF_PATH and os.path.exists(WELCOME_GIF_PATH) and os.path.getsize(WELCOME_GIF_PATH) > 100:
         try:
             with open(WELCOME_GIF_PATH, "rb") as gif_file:
                 await msg.reply_animation(
@@ -11717,6 +11730,251 @@ async def cmd_iaestado(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
     await reply_html(msg, "\n".join(lineas))
 
 
+# ----------------------- Karma y Resumen con IA -----------------------
+
+_KARMA_PLUS_RE = re.compile(
+    r"^(?:\+1|\+\+|👍|❤️|❤|🙏|💯)(?:\s|$|[!.,;:?])"
+    r"|\b(?:gracias|muchas\s+gracias|mil\s+gracias|thanks|thank\s+you|ty|"
+    r"te\s+pasaste|grande|crack|genio|capo|[ií]dolo)\b",
+    re.IGNORECASE,
+)
+_KARMA_COOLDOWN_SECONDS = 60
+_karma_cooldowns: Dict[Tuple[int, int, int], float] = {}
+
+_CHAT_BUFFER_MAX_CHATS = 200
+_CHAT_BUFFER_MAX_MSGS = 150
+_chat_msg_buffer: Dict[int, deque] = {}
+
+
+def _karma_add(chat_id: int, user_id: int, name: str, delta: int = 1) -> int:
+    clean_name = (name or "Usuario").strip()[:80]
+    row = db.fetchone(
+        "SELECT points FROM karma WHERE chat_id = %s AND user_id = %s",
+        (chat_id, user_id),
+    )
+    if row:
+        new_pts = int(row["points"]) + delta
+        db.execute(
+            "UPDATE karma SET points = %s, name = %s WHERE chat_id = %s AND user_id = %s",
+            (new_pts, clean_name, chat_id, user_id),
+        )
+        return new_pts
+    db.execute(
+        "INSERT INTO karma (chat_id, user_id, points, name) VALUES (%s, %s, %s, %s)",
+        (chat_id, user_id, delta, clean_name),
+    )
+    return delta
+
+
+def _karma_get(chat_id: int, user_id: int) -> Tuple[int, Optional[int]]:
+    row = db.fetchone(
+        "SELECT points FROM karma WHERE chat_id = %s AND user_id = %s",
+        (chat_id, user_id),
+    )
+    if not row:
+        return 0, None
+    pts = int(row["points"])
+    rank_row = db.fetchone(
+        "SELECT COUNT(*) AS n FROM karma WHERE chat_id = %s AND points > %s",
+        (chat_id, pts),
+    )
+    rank = int(rank_row["n"]) + 1 if rank_row else 1
+    return pts, rank
+
+
+def _record_group_message(chat_id: int, user_name: str, text: str) -> None:
+    clean_text = " ".join((text or "").split())
+    if len(clean_text) < 2:
+        return
+    if len(clean_text) > 280:
+        clean_text = clean_text[:280] + "…"
+    buf = _chat_msg_buffer.get(chat_id)
+    if buf is None:
+        if len(_chat_msg_buffer) >= _CHAT_BUFFER_MAX_CHATS:
+            oldest = next(iter(_chat_msg_buffer))
+            _chat_msg_buffer.pop(oldest, None)
+        buf = deque(maxlen=_CHAT_BUFFER_MAX_MSGS)
+        _chat_msg_buffer[chat_id] = buf
+    buf.append((time.time(), (user_name or "Usuario").strip()[:32], clean_text))
+
+
+async def on_karma_and_buffer(
+    update: Update, context: ContextTypes.DEFAULT_TYPE
+) -> None:
+    """Registra mensajes recientes en memoria para /resumen y suma karma al responder."""
+    msg = update.effective_message
+    chat = update.effective_chat
+    user = update.effective_user
+    if not msg or not chat or not user or user.is_bot:
+        return
+    if chat.type == ChatType.PRIVATE:
+        return
+    text = (msg.text or "").strip()
+    if not text or text.startswith("/"):
+        return
+
+    _record_group_message(chat.id, user.first_name or user.username or "Usuario", text)
+
+    reply = msg.reply_to_message
+    target = reply.from_user if reply else None
+    if not target or target.is_bot or target.id == user.id:
+        return
+    if not _KARMA_PLUS_RE.search(text):
+        return
+
+    now = time.monotonic()
+    key = (chat.id, user.id, target.id)
+    if now - _karma_cooldowns.get(key, 0.0) < _KARMA_COOLDOWN_SECONDS:
+        return
+    _karma_cooldowns[key] = now
+    if len(_karma_cooldowns) > 2000:
+        cutoff = now - _KARMA_COOLDOWN_SECONDS
+        for k in [k for k, ts in _karma_cooldowns.items() if ts < cutoff]:
+            _karma_cooldowns.pop(k, None)
+
+    target_name = target.first_name or target.username or "Usuario"
+    try:
+        total = await asyncio.to_thread(_karma_add, chat.id, target.id, target_name, 1)
+    except Exception:  # noqa: BLE001
+        logger.debug("No pude actualizar karma en %s", chat.id)
+        return
+
+    await reply_html(
+        msg,
+        f"✨ <b>{html.escape(target_name)}</b> ganó <b>+1</b> de karma · "
+        f"Total: <b>{total}</b>",
+    )
+
+
+async def cmd_karma(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """/karma — muestra el karma propio o del usuario al que respondes."""
+    msg = update.effective_message
+    chat = update.effective_chat
+    user = update.effective_user
+    if not msg or not chat or not user or chat.type == ChatType.PRIVATE:
+        return
+    target = (
+        msg.reply_to_message.from_user
+        if msg.reply_to_message and msg.reply_to_message.from_user
+        else user
+    )
+    target_name = target.first_name or target.username or "Usuario"
+    pts, rank = await asyncio.to_thread(_karma_get, chat.id, target.id)
+    from remi.help_cards import card, header
+
+    rank_txt = f"Puesto #{rank} en el grupo" if rank else "Aún sin puntos registrados"
+    await reply_html(
+        msg,
+        header("REPUTACIÓN", f"Karma de {target_name}")
+        + "\n\n"
+        + card(
+            "✨ Puntuación",
+            f"<b>{pts}</b> puntos  ·  {rank_txt}",
+            mono=False,
+        )
+        + "\n\n<i>Tip: responde a alguien con +1, 👍 o «gracias» para darle karma.</i>",
+    )
+
+
+async def cmd_topkarma(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """/topkarma — ranking Top 10 de reputación del grupo."""
+    msg = update.effective_message
+    chat = update.effective_chat
+    if not msg or not chat or chat.type == ChatType.PRIVATE:
+        return
+    rows = await asyncio.to_thread(
+        db.fetchall,
+        "SELECT user_id, name, points FROM karma WHERE chat_id = %s "
+        "ORDER BY points DESC LIMIT 10",
+        (chat.id,),
+    )
+    from remi.help_cards import card, header
+
+    if not rows:
+        await reply_html(
+            msg,
+            header("REPUTACIÓN", "Top Karma")
+            + "\n\n"
+            + card(
+                "Sin registros aún",
+                "Responde a otro miembro con +1, 👍 o «gracias» para empezar el ranking.",
+                mono=False,
+            ),
+        )
+        return
+    medals = ("🥇", "🥈", "🥉")
+    lineas = []
+    for idx, r in enumerate(rows):
+        icon = medals[idx] if idx < 3 else f"{idx + 1}."
+        nombre = html.escape(str(r.get("name") or f"Usuario {r['user_id']}"))
+        lineas.append(f"{icon} <b>{nombre}</b> — {int(r['points'])} pts")
+    await reply_html(
+        msg,
+        header("REPUTACIÓN", "Top 10 Karma del grupo")
+        + "\n\n<blockquote>"
+        + "\n".join(lineas)
+        + "</blockquote>",
+    )
+
+
+async def cmd_resumen(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """/resumen [n] — resume con IA los últimos mensajes recientes en memoria."""
+    msg = update.effective_message
+    chat = update.effective_chat
+    if not msg or not chat or chat.type == ChatType.PRIVATE:
+        return
+    buf = _chat_msg_buffer.get(chat.id)
+    if not buf or len(buf) < 3:
+        await reply_html(
+            msg,
+            "📝 Aún no hay suficientes mensajes recientes en memoria para resumir "
+            "(necesito al menos 3 desde que el bot está activo).",
+        )
+        return
+    limit = 60
+    if context.args and context.args[0].isdigit():
+        limit = max(15, min(int(context.args[0]), _CHAT_BUFFER_MAX_MSGS))
+    items = list(buf)[-limit:]
+    transcript = "\n".join(f"{name}: {text}" for _ts, name, text in items)
+    if len(transcript) > 6500:
+        transcript = transcript[-6500:]
+
+    try:
+        await context.bot.send_chat_action(chat_id=chat.id, action=ChatAction.TYPING)
+    except TelegramError:
+        pass
+
+    system_prompt = (
+        "Eres Remi, un asistente útil para grupos de Telegram. "
+        "Resume la conversación en español de forma clara, breve y neutral, "
+        "usando entre 3 y 6 viñetas cortas (temas principales, acuerdos o conclusiones "
+        "y preguntas pendientes si las hay). No inventes nada ni saludes."
+    )
+    try:
+        resumen = await ask_ai(
+            f"Resume estos {len(items)} mensajes recientes del grupo:\n\n{transcript}",
+            system=system_prompt,
+            max_tokens=500,
+        )
+    except Exception as exc:  # noqa: BLE001
+        await reply_html(
+            msg,
+            "⚠️ No pude generar el resumen ahora mismo: "
+            + html.escape(str(exc)[:140]),
+        )
+        return
+
+    from remi.help_cards import header
+
+    await reply_html(
+        msg,
+        header("RESUMEN CON IA", f"Últimos {len(items)} mensajes")
+        + "\n\n<blockquote>"
+        + html.escape(resumen.strip())
+        + "</blockquote>",
+    )
+
+
 # -------------------------------- Limpiar BD --------------------------------
 
 CLEAN_DB_TABLES: Dict[str, str] = {
@@ -11728,7 +11986,21 @@ CLEAN_DB_TABLES: Dict[str, str] = {
     "verificaciones": "verifications",
     "feedback": "feedback",
     "comandos": "disabled_commands",
+    "bloqueos": "locks",
+    "listanegra": "blacklist",
+    "citas": "quotes",
+    "afk": "afk",
+    "solicitudes": "join_requests",
+    "karma": "karma",
 }
+
+
+def _delete_chat_quotes(chat_id: int) -> None:
+    db.execute(
+        "DELETE FROM quote_votes WHERE quote_id IN (SELECT id FROM quotes WHERE chat_id = %s)",
+        (chat_id,),
+    )
+    db.execute("DELETE FROM quote_packs WHERE chat_id = %s", (chat_id,))
 
 
 def _clean_db_execute(chat_id: int, key: str) -> Tuple[int, str]:
@@ -11741,6 +12013,8 @@ def _clean_db_execute(chat_id: int, key: str) -> Tuple[int, str]:
             )
             n = int(row["n"]) if row else 0
             total += n
+            if nombre == "citas":
+                _delete_chat_quotes(chat_id)
             if n:
                 db.execute(f"DELETE FROM {tabla} WHERE chat_id = %s", (chat_id,))
             partes.append(f"• {nombre}: {n}")
@@ -11751,6 +12025,8 @@ def _clean_db_execute(chat_id: int, key: str) -> Tuple[int, str]:
         return 0, "No conozco ese tipo de registros."
     row = db.fetchone(f"SELECT COUNT(*) AS n FROM {tabla} WHERE chat_id = %s", (chat_id,))
     n = int(row["n"]) if row else 0
+    if key == "citas":
+        _delete_chat_quotes(chat_id)
     db.execute(f"DELETE FROM {tabla} WHERE chat_id = %s", (chat_id,))
     if key == "filtros":
         invalidate_filters(chat_id)
@@ -11766,16 +12042,30 @@ async def cmd_clean_db(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
         return
     args = context.args or []
     if not args:
+        items = list(CLEAN_DB_TABLES.keys())
         filas = [
-            [InlineKeyboardButton(f"🧽 {nombre}", callback_data=f"bd:{chat.id}:{nombre}")]
-            for nombre in CLEAN_DB_TABLES
+            [
+                InlineKeyboardButton(
+                    f"🧽 {nombre.capitalize()}",
+                    callback_data=f"bd:{chat.id}:{nombre}",
+                )
+                for nombre in items[i : i + 2]
+            ]
+            for i in range(0, len(items), 2)
         ]
         filas.append(
             [InlineKeyboardButton("💣 Borrar TODO", callback_data=f"bd:{chat.id}:todo")]
         )
+        from remi.help_cards import card, header
+
         await msg.reply_text(
-            "🧽 <b>Limpiar registros del grupo</b>\n\n"
-            "Elige qué borrar (no se puede deshacer):",
+            header("ADMINISTRACIÓN", "Limpiar registros del grupo")
+            + "\n\n"
+            + card(
+                "⚠️ Acción irreversible",
+                "Elige en los botones qué tabla quieres vaciar en este grupo.",
+                mono=False,
+            ),
             parse_mode=ParseMode.HTML,
             reply_markup=InlineKeyboardMarkup(filas),
         )
@@ -12299,6 +12589,17 @@ async def main() -> None:
         MessageHandler(filters.TEXT & ~filters.COMMAND, on_remi_mention, block=False),
         group=1,
     )
+    application.add_handler(CommandHandler(["karma", "rep", "reputacion"], cmd_karma))
+    application.add_handler(CommandHandler(["topkarma", "karmatop", "reptop"], cmd_topkarma))
+    application.add_handler(CommandHandler(["resumen", "summary", "tldr"], cmd_resumen))
+    application.add_handler(
+        MessageHandler(
+            filters.TEXT & ~filters.COMMAND & ~filters.ChatType.PRIVATE,
+            on_karma_and_buffer,
+            block=False,
+        ),
+        group=3,
+    )
     application.add_handler(CommandHandler(["limpiar_bd", "cleandb"], cmd_clean_db))
     application.add_handler(
         CommandHandler(
@@ -12523,6 +12824,7 @@ async def main() -> None:
             try:
                 await application.shutdown()
             finally:
+                await close_ai_session()
                 await runner.cleanup()
                 db.reset()
 

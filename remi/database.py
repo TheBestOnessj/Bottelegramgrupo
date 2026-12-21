@@ -9,7 +9,9 @@ from typing import Any, Dict, List, Optional, Tuple
 import psycopg
 from psycopg.rows import dict_row
 
-from remi.config import DATABASE_URL
+import re
+
+from remi.config import DATABASE_URL, SQLITE_PATH
 
 logger = logging.getLogger("remi")
 
@@ -17,7 +19,7 @@ logger = logging.getLogger("remi")
 class Database:
     """Conexiones persistentes + lock para uso seguro desde handlers async."""
 
-    def __init__(self, db_url: str = "", sqlite_path: str = "bot_local.db"):
+    def __init__(self, db_url: str = "", sqlite_path: str = SQLITE_PATH):
         self.db_url = db_url
         self.sqlite_path = sqlite_path
         self.use_pg = bool(db_url)
@@ -60,7 +62,12 @@ class Database:
     def _adapt_sql(self, sql: str) -> str:
         if self.use_pg:
             return sql
-        return sql.replace("%s", "?")
+        # Reemplaza %s por ? únicamente fuera de literales de cadena SQL.
+        return re.sub(
+            r"'(?:''|[^'])*'|(%s)",
+            lambda m: "?" if m.group(1) else m.group(0),
+            sql,
+        )
 
     def _rollback_after_error(self) -> None:
         """Limpia una transacción fallida sin descartar una conexión sana."""
@@ -644,11 +651,39 @@ class Database:
             )
             """
         )
+        # Karma / reputación por grupo (+1 / gracias al responder a alguien).
+        self.execute(
+            f"""
+            CREATE TABLE IF NOT EXISTS karma (
+                chat_id {int_type} NOT NULL,
+                user_id {int_type} NOT NULL,
+                points INTEGER DEFAULT 0,
+                name TEXT DEFAULT '',
+                PRIMARY KEY (chat_id, user_id)
+            )
+            """
+        )
+        self.execute(
+            "CREATE INDEX IF NOT EXISTS idx_karma_chat_points "
+            "ON karma (chat_id, points DESC)"
+        )
         # Migración para BDs creadas antes de las reacciones de citas:
         # si la tabla quotes ya existía, faltan las columnas de votos.
         self.ensure_column("quotes", "react_laugh INTEGER DEFAULT 0")
         self.ensure_column("quotes", "react_cry INTEGER DEFAULT 0")
         self.ensure_column("quotes", "react_angry INTEGER DEFAULT 0")
+
+    def _existing_columns(self, table: str) -> set:
+        """Obtiene el conjunto de columnas existentes de una tabla (en minúsculas)."""
+        if self.use_pg:
+            rows = self.fetchall(
+                "SELECT column_name FROM information_schema.columns "
+                "WHERE table_schema = current_schema() AND table_name = %s",
+                (table,),
+            )
+            return {str(r["column_name"]).lower() for r in rows}
+        rows = self.fetchall(f"PRAGMA table_info({table})")
+        return {str(r["name"]).lower() for r in rows}
 
     def ensure_column(self, table: str, column_def: str) -> bool:
         """Agrega una columna si no existe (compatible con Postgres y SQLite).
@@ -656,24 +691,18 @@ class Database:
         Devuelve True si la columna tuvo que crearse (migración nueva).
         """
         col_name = column_def.split()[0]
-        try:
-            self.execute(f"ALTER TABLE {table} ADD COLUMN {column_def}")
-            return True
-        except Exception as exc:
-            # Solo se ignora el caso esperado de columna duplicada. Un error de
-            # conexión, tabla inexistente o SQL inválido debe detener el arranque
-            # en vez de dejar una base parcialmente migrada.
-            sqlstate = getattr(exc, "sqlstate", None)
-            message = str(exc).lower()
-            duplicate_column = (
-                sqlstate == "42701"
-                or "duplicate column name" in message
-                or "column already exists" in message
-            )
-            if duplicate_column:
-                logger.debug("Migración omitida: %s.%s ya existe", table, col_name)
-                return False
-            raise
+        cache = getattr(self, "_columns_cache", None)
+        if cache is None:
+            cache = {}
+            self._columns_cache = cache
+        if table not in cache:
+            cache[table] = self._existing_columns(table)
+        if col_name.lower() in cache[table]:
+            logger.debug("Migración omitida: %s.%s ya existe", table, col_name)
+            return False
+        self.execute(f"ALTER TABLE {table} ADD COLUMN {column_def}")
+        cache[table].add(col_name.lower())
+        return True
 
 
 db = Database(DATABASE_URL)

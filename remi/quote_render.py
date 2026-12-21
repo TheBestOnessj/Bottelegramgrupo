@@ -20,6 +20,7 @@ from __future__ import annotations
 
 import io
 import os
+from collections import OrderedDict
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 # ------------------------------------------------------------------------------
@@ -58,7 +59,8 @@ _EMOJI_CANDIDATES = [
 
 _FONT_CACHE: Dict[Tuple[str, int], Any] = {}
 _EMOJI_FONT_CACHE: Dict[None, Any] = {}
-_EMOJI_IMG_CACHE: Dict[Tuple[str, int], Any] = {}
+_EMOJI_IMG_CACHE: "OrderedDict[Tuple[str, int], Any]" = OrderedDict()
+_EMOJI_IMG_CACHE_MAX = 256
 _EMOJI_BASE_SIZE = 109  # único tamaño válido de NotoColorEmoji (bitmap)
 
 
@@ -203,7 +205,7 @@ def _split_runs(s: str) -> List[Tuple[str, bool]]:
     cur_kind: Optional[bool] = None
     for ch in s:
         kind = _is_emoji_char(ch)
-        if cur and kind != cur_kind and not (kind and cur_kind is False and False):
+        if cur and kind != cur_kind:
             runs.append((cur, bool(cur_kind)))
             cur = ""
         cur += ch
@@ -221,6 +223,7 @@ def _emoji_image(text: str, size: int):
         return None
     key = (text, size)
     if key in _EMOJI_IMG_CACHE:
+        _EMOJI_IMG_CACHE.move_to_end(key)
         return _EMOJI_IMG_CACHE[key]
     from PIL import Image, ImageDraw
 
@@ -230,6 +233,8 @@ def _emoji_image(text: str, size: int):
     bbox = img.getbbox()
     if not bbox:
         _EMOJI_IMG_CACHE[key] = None
+        if len(_EMOJI_IMG_CACHE) > _EMOJI_IMG_CACHE_MAX:
+            _EMOJI_IMG_CACHE.popitem(last=False)
         return None
     img = img.crop(bbox)
     ratio = size / max(1, img.size[1])
@@ -238,6 +243,8 @@ def _emoji_image(text: str, size: int):
         getattr(Image, "Resampling", Image).LANCZOS,
     )
     _EMOJI_IMG_CACHE[key] = img
+    if len(_EMOJI_IMG_CACHE) > _EMOJI_IMG_CACHE_MAX:
+        _EMOJI_IMG_CACHE.popitem(last=False)
     return img
 
 
@@ -274,8 +281,6 @@ def _utf16_index_map(text: str) -> List[int]:
     for i, ch in enumerate(text):
         out.append(i)
         u16 += 2 if ord(ch) > 0xFFFF else 1
-        if u16 and False:  # noqa: SIM108 — solo para claridad
-            pass
     out.append(len(text))
     return out
 
@@ -327,7 +332,9 @@ def _segments(text: str, entities: Optional[Sequence[Any]] = None):
         st = dict(base)
         for i0, i1, style in spans:
             if i0 <= a and b <= i1:
-                st.update(style)
+                for k, v in style.items():
+                    if v:
+                        st[k] = True
         out.append((text[a:b], st))
     return [(t, s) for t, s in out if t]
 
@@ -359,9 +366,22 @@ def _emoji_units(s: str) -> List[str]:
     """Agrupa caracteres emoji en unidades dibujables (banderas, parejas ZWJ…)."""
     units: List[str] = []
     cur = ""
+    join_next = False
     for ch in s:
-        if ch == "\u200d" or ord(ch) == 0xFE0F or (0x1F3FB <= ord(ch) <= 0x1F3FF):
+        cp = ord(ch)
+        if ch == "\u200d":
             cur += ch
+            join_next = True
+            continue
+        if (
+            join_next
+            or cp == 0xFE0F
+            or cp == 0x20E3
+            or (0x1F3FB <= cp <= 0x1F3FF)
+            or (cur and 0x1F1E6 <= cp <= 0x1F1FF and 0x1F1E6 <= ord(cur[-1]) <= 0x1F1FF and len(cur) == 1)
+        ):
+            cur += ch
+            join_next = False
             continue
         if cur:
             units.append(cur)
@@ -405,8 +425,16 @@ def _draw_rich_line(
                         )
                     x += w
                 continue
-            draw.text((x, y), chunk, font=font, fill=fill)
             w = draw.textlength(chunk, font=font)
+            if style.get("spoiler"):
+                draw.rounded_rectangle(
+                    (x - 1, y + 2, x + w + 1, y + size * 1.15),
+                    6,
+                    fill=_rgba((120, 118, 140, 220)),
+                )
+                x += w
+                continue
+            draw.text((x, y), chunk, font=font, fill=fill)
             if style.get("under") or style.get("link"):
                 draw.rectangle(
                     (x, y + size * 1.12, x + w, y + size * 1.12 + 2), fill=fill
@@ -608,16 +636,17 @@ def render_quote_image(
     y_cursor += body_h
     media_h = 0
     media_w = 0
+    media_img = None
     if media_bytes:
         try:
-            mimg = Image.open(io.BytesIO(media_bytes)).convert("RGBA")
+            media_img = Image.open(io.BytesIO(media_bytes)).convert("RGBA")
             max_mw = inner_w
-            scale = min(1.0, max_mw / max(1, mimg.size[0]), 360 / max(1, mimg.size[1]))
-            media_w = max(1, int(mimg.size[0] * scale))
-            media_h = max(1, int(mimg.size[1] * scale))
+            scale = min(1.0, max_mw / max(1, media_img.size[0]), 360 / max(1, media_img.size[1]))
+            media_w = max(1, int(media_img.size[0] * scale))
+            media_h = max(1, int(media_img.size[1] * scale))
             y_cursor += media_h + 16
         except Exception:  # noqa: BLE001
-            media_bytes = None
+            media_img = None
     # El avatar va SIEMPRE abajo a la izquierda, debajo del texto citado.
     y_cursor += AV_GAP + AV
     bubble_h = y_cursor + PAD
@@ -714,16 +743,17 @@ def render_quote_image(
         _draw_rich_line(draw, ln, tx, y, SIZE_TEXT, LINE_H, img=img)
         y += LINE_H
 
-    if media_bytes:
+    if media_img is not None:
         try:
-            mimg = Image.open(io.BytesIO(media_bytes)).convert("RGBA")
             resample = getattr(Image, "Resampling", Image).LANCZOS
-            mimg = mimg.resize((media_w, media_h), resample)
+            mimg = media_img.resize((media_w, media_h), resample)
             mask = Image.new("L", (media_w, media_h), 0)
             ImageDraw.Draw(mask).rounded_rectangle(
                 (0, 0, media_w, media_h), 18, fill=255
             )
-            img.paste(mimg, (int(tx), int(y + 16)), mask)
+            mimg_masked = Image.new("RGBA", (media_w, media_h), (0, 0, 0, 0))
+            mimg_masked.paste(mimg, (0, 0), mask)
+            img.alpha_composite(mimg_masked, (int(tx), int(y + 16)))
         except Exception:  # noqa: BLE001
             pass
 

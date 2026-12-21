@@ -21,6 +21,33 @@ logger = logging.getLogger("remi")
 TIMEOUT = aiohttp.ClientTimeout(total=45, connect=10, sock_read=35)
 MODELS_TIMEOUT = aiohttp.ClientTimeout(total=12, connect=5, sock_read=8)
 MODEL_CACHE_TTL = 900  # 15 minutos: los catálogos de modelos cambian.
+MODEL_FALLBACK_TTL = 60  # 1 minuto si falló la consulta del catálogo.
+_shared_session: aiohttp.ClientSession | None = None
+_shared_session_loop: asyncio.AbstractEventLoop | None = None
+
+
+def _get_session() -> aiohttp.ClientSession:
+    """Devuelve una ClientSession reutilizable asociada al event loop actual."""
+    global _shared_session, _shared_session_loop
+    loop = asyncio.get_running_loop()
+    if (
+        _shared_session is None
+        or _shared_session.closed
+        or _shared_session_loop is not loop
+    ):
+        connector = aiohttp.TCPConnector(limit=8, ttl_dns_cache=300)
+        _shared_session = aiohttp.ClientSession(timeout=TIMEOUT, connector=connector)
+        _shared_session_loop = loop
+    return _shared_session
+
+
+async def close_session() -> None:
+    """Cierra la sesión HTTP compartida al apagar el bot."""
+    global _shared_session, _shared_session_loop
+    if _shared_session is not None and not _shared_session.closed:
+        await _shared_session.close()
+    _shared_session = None
+    _shared_session_loop = None
 MAX_MODELS_PER_PROVIDER = 5
 MAX_AI_TOTAL_SECONDS = 120
 _PROVIDER_SEMAPHORE = asyncio.Semaphore(3)
@@ -216,7 +243,7 @@ async def _chat_con_reintento(
     text, truncated = await _post_completion(
         session, url, api_key, model, prompt, system, max_tokens
     )
-    if text and truncated:
+    if text and truncated and max_tokens >= 128:
         larger = min(6000, max(1500, max_tokens * 4))
         if larger > max_tokens:
             try:
@@ -235,7 +262,8 @@ async def _modelos_prov(
 ) -> List[str]:
     now = time.monotonic()
     cached = provider.get("_modelos") or []
-    if cached and now - float(provider.get("_modelos_at") or 0) < MODEL_CACHE_TTL:
+    ttl = MODEL_FALLBACK_TTL if provider.get("_modelos_fallback") else MODEL_CACHE_TTL
+    if cached and now - float(provider.get("_modelos_at") or 0) < ttl:
         return list(cached)
 
     ids: List[str] = []
@@ -263,11 +291,13 @@ async def _modelos_prov(
     ]
     preferred = [m for m in provider["preferidos"] if m in ids]
     ordered = preferred + [m for m in ids if m not in preferred]
-    if not ordered:
+    fallback = not ordered
+    if fallback:
         # Fallback a modelos conocidos si el endpoint de catálogo no responde.
         ordered = list(provider["preferidos"])
     provider["_modelos"] = ordered
     provider["_modelos_at"] = now
+    provider["_modelos_fallback"] = fallback
     return list(ordered)
 
 
@@ -290,6 +320,8 @@ async def _ask_proveedor(
                 provider["_ok"] = model
                 return model, text
         except Exception as exc:  # noqa: BLE001
+            if provider.get("_ok") == model:
+                provider["_ok"] = None
             failures.append(f"{model}: {str(exc)[:100]}")
             logger.warning("%s (%s) falló: %s", provider["nombre"], model, str(exc)[:180])
     raise AIFailure("; ".join(failures)[:400] or f"{provider['nombre']} sin modelos disponibles")
@@ -301,9 +333,9 @@ async def test_proveedor(nombre: str) -> str:
         raise AIFailure(f"proveedor desconocido: {nombre}")
     if not provider["key"]:
         raise AIFailure(f"sin clave de {provider['nombre']} (variable {provider['env']})")
-    async with aiohttp.ClientSession(timeout=TIMEOUT) as session:
-        async with _PROVIDER_SEMAPHORE:
-            model, _ = await _ask_proveedor(session, provider, "responde solo: ok", "", 32)
+    session = _get_session()
+    async with _PROVIDER_SEMAPHORE:
+        model, _ = await _ask_proveedor(session, provider, "responde solo: ok", "", 32)
     return model
 
 
@@ -348,40 +380,39 @@ async def ask_ai(prompt: str, system: str = "", max_tokens: int = 1500) -> str:
         raise AIFailure("pregunta vacía")
     failures: List[str] = []
     deadline = time.monotonic() + MAX_AI_TOTAL_SECONDS
-    connector = aiohttp.TCPConnector(limit=8, ttl_dns_cache=300)
-    async with aiohttp.ClientSession(timeout=TIMEOUT, connector=connector) as session:
-        async with _PROVIDER_SEMAPHORE:
-            for provider in _PROVEEDORES:
-                if not provider["key"]:
-                    continue
-                remaining = deadline - time.monotonic()
-                if remaining <= 1:
-                    break
-                try:
-                    _model, text = await asyncio.wait_for(
-                        _ask_proveedor(session, provider, prompt, system, max_tokens),
-                        timeout=remaining,
-                    )
-                    if text:
-                        return text
-                except asyncio.TimeoutError:
-                    failures.append(f"{provider['nombre'].lower()}: tiempo máximo agotado")
-                    break
-                except Exception as exc:  # noqa: BLE001
-                    failures.append(f"{provider['nombre'].lower()}: {str(exc)[:160]}")
+    session = _get_session()
+    async with _PROVIDER_SEMAPHORE:
+        for provider in _PROVEEDORES:
+            if not provider["key"]:
+                continue
             remaining = deadline - time.monotonic()
-            if remaining > 1:
-                try:
-                    text = await asyncio.wait_for(
-                        _ask_pollinations(session, prompt, system, max_tokens),
-                        timeout=remaining,
-                    )
-                    if text:
-                        return text
-                except asyncio.TimeoutError:
-                    failures.append("pollinations: tiempo máximo agotado")
-                except Exception as exc:  # noqa: BLE001
-                    failures.append(f"pollinations: {str(exc)[:160]}")
+            if remaining <= 1:
+                break
+            try:
+                _model, text = await asyncio.wait_for(
+                    _ask_proveedor(session, provider, prompt, system, max_tokens),
+                    timeout=remaining,
+                )
+                if text:
+                    return text
+            except asyncio.TimeoutError:
+                failures.append(f"{provider['nombre'].lower()}: tiempo máximo agotado")
+                break
+            except Exception as exc:  # noqa: BLE001
+                failures.append(f"{provider['nombre'].lower()}: {str(exc)[:160]}")
+        remaining = deadline - time.monotonic()
+        if remaining > 1:
+            try:
+                text = await asyncio.wait_for(
+                    _ask_pollinations(session, prompt, system, max_tokens),
+                    timeout=remaining,
+                )
+                if text:
+                    return text
+            except asyncio.TimeoutError:
+                failures.append("pollinations: tiempo máximo agotado")
+            except Exception as exc:  # noqa: BLE001
+                failures.append(f"pollinations: {str(exc)[:160]}")
     raise AIFailure("; ".join(failures) or "sin proveedores de IA")
 
 
@@ -396,10 +427,9 @@ async def generate_image(prompt: str, width: int = 1024, height: int = 1024) -> 
         f"?width={width}&height={height}&nologo=true"
     )
     try:
-        async with aiohttp.ClientSession(
-            timeout=aiohttp.ClientTimeout(total=120, connect=10, sock_read=100)
-        ) as session:
-            async with session.get(url) as resp:
+        session = _get_session()
+        img_timeout = aiohttp.ClientTimeout(total=120, connect=10, sock_read=100)
+        async with session.get(url, timeout=img_timeout) as resp:
                 if resp.status != 200:
                     raise AIFailure(f"Pollinations respondió HTTP {resp.status}")
                 data = await resp.read()
