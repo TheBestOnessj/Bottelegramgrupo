@@ -20,6 +20,9 @@ from functools import wraps
 from typing import Any, Dict, List, Optional, Tuple
 from aiohttp import web
 from telegram import (
+    BotCommand,
+    BotCommandScopeAllChatAdministrators,
+    BotCommandScopeDefault,
     ChatPermissions,
     InlineKeyboardButton,
     InlineKeyboardMarkup,
@@ -8894,11 +8897,16 @@ async def on_bot_added(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
     kb = InlineKeyboardMarkup(
         [
             [
+                InlineKeyboardButton("✨ Funciones", callback_data="funcs:0"),
+                InlineKeyboardButton("❓ FAQ", callback_data="mod:0:FAQ"),
+            ],
+            [
+                InlineKeyboardButton("🛠 Soporte", url=SUPPORT_URL),
                 InlineKeyboardButton(
-                    "➕ Agregar a otro grupo",
+                    "➕ Otro grupo",
                     url=f"https://t.me/{username}?startgroup=true",
-                )
-            ]
+                ),
+            ],
         ]
     )
     try:
@@ -11742,6 +11750,65 @@ async def cmd_iaestado(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
     await reply_html(msg, "\n".join(lineas))
 
 
+async def _auto_delete_later(msg, delay: float = 15.0) -> None:
+    """Elimina un aviso temporal del bot tras `delay` segundos sin ensuciar el chat."""
+    if not msg:
+        return
+    try:
+        await asyncio.sleep(max(1.0, float(delay)))
+        await msg.delete()
+    except TelegramError:
+        pass
+    except Exception:  # noqa: BLE001
+        logger.debug("No pude auto-borrar un mensaje temporal")
+
+
+async def setup_bot_commands(bot) -> None:
+    """Registra menús nativos de Telegram separados para usuarios y administradores."""
+    user_cmds = [
+        BotCommand("start", "Inicio y menú principal"),
+        BotCommand("ayuda", "Lista de comandos y módulos"),
+        BotCommand("resumen", "Resumen con IA de la charla reciente"),
+        BotCommand("karma", "Tu puntuación de reputación"),
+        BotCommand("topkarma", "Ranking Top 10 de karma"),
+        BotCommand("q", "Convierte un mensaje en sticker de cita"),
+        BotCommand("afk", "Márcate como ausente"),
+        BotCommand("reglas", "Muestra las reglas del grupo"),
+        BotCommand("ranking", "Actividad del grupo (24h/7d/30d)"),
+        BotCommand("traducir", "Traduce texto o un mensaje"),
+        BotCommand("ia", "Pregunta algo a la IA de Remi"),
+        BotCommand("info", "Datos de un usuario"),
+        BotCommand("reportar", "Avisa a los administradores"),
+        BotCommand("privacidad", "Política de privacidad"),
+    ]
+    admin_cmds = [
+        BotCommand("conectar", "Panel remoto del grupo en privado"),
+        BotCommand("banear", "Banea a un usuario (admite duración)"),
+        BotCommand("silenciar", "Silencia a un usuario"),
+        BotCommand("expulsar", "Expulsa a un usuario del grupo"),
+        BotCommand("advertir", "Da una advertencia"),
+        BotCommand("limpiar", "Borra mensajes recientes"),
+        BotCommand("bloquear", "Bloquea tipos de contenido"),
+        BotCommand("antiflood", "Configura el límite antispam"),
+        BotCommand("verificacion", "Activa captcha para nuevos miembros"),
+        BotCommand("modo_nocturno", "Programa horarios del grupo"),
+        BotCommand("poner_reglas", "Configura las reglas"),
+        BotCommand("poner_bienvenida", "Configura el mensaje de bienvenida"),
+        BotCommand("registros", "Canal de logs de moderación"),
+        BotCommand("limpiar_bd", "Limpia registros del grupo"),
+        BotCommand("resumen", "Resumen con IA de la charla reciente"),
+        BotCommand("ayuda", "Menú completo de comandos"),
+    ]
+    try:
+        await bot.set_my_commands(user_cmds, scope=BotCommandScopeDefault())
+        await bot.set_my_commands(
+            admin_cmds, scope=BotCommandScopeAllChatAdministrators()
+        )
+        logger.info("Menús nativos de Telegram registrados (usuarios y admins).")
+    except TelegramError as exc:
+        logger.warning("No pude registrar set_my_commands: %s", exc)
+
+
 # ----------------------- Karma y Resumen con IA -----------------------
 
 _KARMA_PLUS_RE = re.compile(
@@ -11851,11 +11918,13 @@ async def on_karma_and_buffer(
         logger.debug("No pude actualizar karma en %s", chat.id)
         return
 
-    await reply_html(
+    sent = await reply_html(
         msg,
         f"✨ <b>{html.escape(target_name)}</b> ganó <b>+1</b> de karma · "
         f"Total: <b>{total}</b>",
     )
+    if sent:
+        asyncio.create_task(_auto_delete_later(sent, 15.0))
 
 
 async def cmd_karma(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -12804,6 +12873,7 @@ async def main() -> None:
         ],
     )
     bot_state.bot = application.bot
+    await setup_bot_commands(application.bot)
     logger.info("Bot iniciado correctamente.")
     if SUDO_USERS or SUDO_USERNAMES:
         await resolve_sudo_usernames(application.bot)
