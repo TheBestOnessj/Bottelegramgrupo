@@ -1,28 +1,26 @@
-"""Menús de ayuda en texto con estilo de tarjetas (sin imágenes).
+"""Menús de ayuda en texto con estilo limpio tipo tarjeta (sin imágenes).
 
-Replica el diseño de help_image.py (cabecera + tarjetas con barra lateral +
-píldora de comando + pie "Remi · Panel de ayuda") usando SOLO HTML de Telegram:
+Diseño compacto inspirado en menús claros de Telegram (como Akami):
+- Cabecera: <blockquote> con » COMANDOS DISPONIBLES + título en negrita
+- Bloque unificado de comandos: <blockquote> con filas `› /comando [args] — Descripción`
+  (el /comando queda fuera de <code> para que sea clicable en azul en Telegram)
+- Bloque separado para atajos de texto o acciones especiales
+- Bloque de ejemplo opcional y pie de marca
 
-- Cabecera  -> <blockquote> con eyebrow en cursiva + título en negrita
-- Tarjeta   -> <blockquote>: barra de color acento + fondo diferenciado
-                (el "stripe" rosa del diseño), <code> = píldora del comando,
-                <i> = descripción
-- Pie       -> línea en cursiva con la marca
-
-Todo cabe en mensajes de texto (con paginación), se edita al instante y se
-traduce con el i18n automático del bot.
+Compatible con paginación automática y con el i18n del bot.
 """
 from __future__ import annotations
 
 import html
+import re
 from typing import Any, Dict, List, Sequence, Tuple
 
 BRAND_FOOTER = "Remi · Panel de ayuda"
-EYEBROW = "COMANDOS DISPONIBLES"
-EYEBROW_SOON = "MÓDULO EN DESARROLLO"
-PAGE_BUDGET = 3400  # dejamos margen bajo el límite de 4096 de Telegram
+EYEBROW = "» COMANDOS DISPONIBLES"
+EYEBROW_SOON = "» MÓDULO EN DESARROLLO"
+PAGE_BUDGET = 3400  # margen bajo el límite de 4096 de Telegram
 
-# ---------------------------------------------------------------- primitivas
+_CMD_SPLIT_RE = re.compile(r"^(/[a-zA-Z0-9_]+)(.*)$")
 
 
 def _esc(text: Any) -> str:
@@ -30,26 +28,60 @@ def _esc(text: Any) -> str:
 
 
 def _sentence(text: str) -> str:
-    """Las descripciones de la lista rápida vienen EN MAYÚSCULAS; las baja
-    al estilo de las tarjetas del diseño ('Banea; es permanente.')."""
+    """Baja a frase normal si la descripción llega completamente en MAYÚSCULAS."""
     t = (text or "").strip()
     return t.capitalize() if t.isupper() else t
 
 
+def _format_cmd_head(cmd: str) -> str:
+    """Deja /comando fuera de <code> para que sea clicable en azul en Telegram."""
+    raw = (cmd or "").strip()
+    if " · " in raw and raw.startswith("/"):
+        parts = [p.strip() for p in raw.split(" · ") if p.strip()]
+        return " · ".join(_esc(p) for p in parts)
+    m = _CMD_SPLIT_RE.match(raw)
+    if m:
+        base, rest = m.group(1), m.group(2).strip()
+        if rest:
+            return f"{_esc(base)} <i>{_esc(rest)}</i>"
+        return _esc(base)
+    return f"<b>{_esc(raw)}</b>"
+
+
 def header(eyebrow: str, title: str) -> str:
-    """Cabecera de menú: eyebrow pequeño + título en negrita."""
+    """Cabecera de menú: eyebrow + título en negrita dentro de blockquote."""
+    eb = (eyebrow or "").strip()
+    if not eb.startswith("»"):
+        eb = f"» {eb}"
     return (
-        f"<blockquote><i>{_esc(eyebrow)}</i>\n"
+        f"<blockquote><b>{_esc(eb)}</b>\n"
         f"<b>{_esc(title)}</b></blockquote>"
     )
 
 
 def card(pill: str, desc: str, mono: bool = True) -> str:
-    """Una tarjeta: píldora (comando en mono, o etiqueta en negrita) + desc."""
+    """Tarjeta individual compatible con llamadas externas (/start, /karma, etc.)."""
     tag = f"<code>{_esc(pill)}</code>" if mono else f"<b>{_esc(pill)}</b>"
     if desc:
         return f"<blockquote>{tag}\n<i>{_esc(desc)}</i></blockquote>"
     return f"<blockquote>{tag}</blockquote>"
+
+
+def _command_row(cmd: str, desc: str) -> str:
+    head = _format_cmd_head(cmd)
+    body = _esc(_sentence(desc))
+    if not body:
+        return f"<b>›</b> {head}"
+    if "\n" in body or len(cmd) > 28:
+        return f"<b>›</b> {head}\n   {body}"
+    return f"<b>›</b> {head} — {body}"
+
+
+def _group_block(title: str, rows: Sequence[Tuple[str, str]]) -> str:
+    lines = [f"<b>{_esc(title.upper())}</b>"]
+    for cmd, desc in rows:
+        lines.append(_command_row(cmd, desc))
+    return "<blockquote>" + "\n".join(lines) + "</blockquote>"
 
 
 def footer() -> str:
@@ -57,16 +89,14 @@ def footer() -> str:
 
 
 def _example_block(lines: Sequence[str]) -> str:
-    parts = ["<blockquote>💡 <b>Ejemplo</b>"]
+    parts = ["<blockquote><b>💡 EJEMPLOS</b>"]
     for ln in lines:
         parts.append(f"<code>{_esc(ln)}</code>")
     return "\n".join(parts) + "</blockquote>"
 
 
 def _paginate(header_html: str, blocks: Sequence[str]) -> List[str]:
-    """Parte los bloques en páginas que caben en un mensaje de Telegram.
-    Nunca parte una tarjeta por la mitad; la cabecera y el pie van en cada
-    página (igual que hacía la versión en imágenes)."""
+    """Divide los bloques en páginas que caben en un mensaje de Telegram."""
     head_cost = len(header_html) + len(footer()) + 24
     pages: List[List[str]] = []
     cur: List[str] = []
@@ -92,20 +122,31 @@ def _paginate(header_html: str, blocks: Sequence[str]) -> List[str]:
     return out or [header_html + "\n\n" + footer()]
 
 
-# ------------------------------------------------------------ menús públicos
-
-
 def module_card_pages(name: str, mod: Dict[str, Any]) -> List[str]:
     """Páginas del menú de un módulo a partir de su entrada en MODULES."""
     if not mod:
-        blocks = [card("📦 Módulo no encontrado",
-                       "Este módulo ya no existe o fue renombrado.", mono=False)]
+        blocks = [
+            card(
+                "📦 Módulo no encontrado",
+                "Este módulo ya no existe o fue renombrado.",
+                mono=False,
+            )
+        ]
         return _paginate(header(EYEBROW, name), blocks)
 
     if mod.get("status") != "done":
-        blocks = [card("🔜 Próximamente",
-                       _sentence(mod.get("desc", "Este módulo todavía no está en el bot; llegará pronto.")),
-                       mono=False)]
+        blocks = [
+            card(
+                "🔜 Próximamente",
+                _sentence(
+                    mod.get(
+                        "desc",
+                        "Este módulo todavía no está en el bot; llegará pronto.",
+                    )
+                ),
+                mono=False,
+            )
+        ]
         return _paginate(header(EYEBROW_SOON, name), blocks)
 
     blocks: List[str] = []
@@ -113,10 +154,20 @@ def module_card_pages(name: str, mod: Dict[str, Any]) -> List[str]:
     if desc:
         blocks.append(f"<i>{_esc(desc)}</i>")
 
+    slash_cmds: List[Tuple[str, str]] = []
+    other_cmds: List[Tuple[str, str]] = []
     for cmd, ayuda in mod.get("commands") or []:
-        cmd = (cmd or "").strip()
-        ayuda = (ayuda or "").strip()
-        blocks.append(card(cmd, ayuda, mono=cmd.startswith("/")))
+        cmd_s = (cmd or "").strip()
+        ayuda_s = (ayuda or "").strip()
+        if cmd_s.startswith("/"):
+            slash_cmds.append((cmd_s, ayuda_s))
+        else:
+            other_cmds.append((cmd_s, ayuda_s))
+
+    if slash_cmds:
+        blocks.append(_group_block("Comandos", slash_cmds))
+    if other_cmds:
+        blocks.append(_group_block("Atajos y uso", other_cmds))
 
     if mod.get("examples"):
         lines = [ln.strip() for ln in mod["examples"].splitlines() if ln.strip()]
@@ -130,20 +181,18 @@ def quick_commands_card_pages(
     sections: Sequence[Tuple[str, Sequence[Tuple[str, str]]]],
     title: str = "Administración",
 ) -> List[str]:
-    """Menú rápido con todos los comandos agrupados por secciones."""
+    """Menú rápido agrupado en tarjetas compactas por sección."""
     header_html = header(EYEBROW, title)
     blocks: List[str] = []
     for titulo, comandos in sections:
-        first = True
+        rows: List[Tuple[str, str]] = []
         for cmd, desc in comandos:
             full = cmd if (cmd or "").startswith("/") else "/" + (cmd or "")
-            c = card(full.strip(), _sentence(desc), mono=True)
-            if first:
-                c = f"<b>{_esc(titulo)}</b>\n\n{c}"
-                first = False
-            blocks.append(c)
+            rows.append((full.strip(), _sentence(desc)))
+        if rows:
+            blocks.append(_group_block(titulo, rows))
     blocks.append(
-        "<blockquote>💡 <b>Truco</b>\n"
+        "<blockquote><b>💡 TRUCO</b>\n"
         "<i>Responde al mensaje del usuario o escribe su @usuario o ID.</i></blockquote>"
     )
     return _paginate(header_html, blocks)

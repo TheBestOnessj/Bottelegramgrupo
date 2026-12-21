@@ -713,7 +713,7 @@ MODULES: Dict[str, Dict[str, Any]] = {
         "desc": "Administra tus grupos desde el privado del bot: panel con ajustes, silenciar/abrir, verificación, antiflood, reglas y estadísticas.",
         "commands": [
             ("/conectar", "En privado: lista tus grupos y abre el panel remoto de cada uno."),
-            ("Panel del grupo", "Botones para silenciar/abrir el grupo, encender/apagar verificación y antiflood, ver reglas y estadísticas."),
+            ("Botones del panel", "Tras usar /conectar: silenciar/abrir el chat, activar verificación o antiflood, ver reglas y estadísticas."),
         ],
         "examples": "/conectar",
     },
@@ -737,9 +737,10 @@ MODULES: Dict[str, Dict[str, Any]] = {
             ("Nombrar a Remi", "Escribe 'Remi' en el mensaje (o respóndele) y la IA contesta sola."),
             ("/ia <pregunta>", "Pregunta directa a la IA (también sabe los comandos)."),
             ("/imagen <descripción>", "Genera una imagen con IA a partir del texto."),
-            ("/chatbot on|off", "Admins: enciende/apaga las respuestas automáticas."),
+            ("/resumen [cantidad]", "Resume con IA los últimos mensajes recientes del grupo (en memoria)."),
+            ("/chatbot on|off", "Admins: enciende/apaga las respuestas automáticas al nombrar a Remi."),
         ],
-        "examples": "oye Remi, ¿qué hace /banear?\n/ia ¿cómo pongo bienvenidas?\n/imagen un gato astronauta en la luna",
+        "examples": "oye Remi, ¿qué hace /banear?\n/ia ¿cómo pongo bienvenidas?\n/resumen 50\n/imagen un gato astronauta en la luna",
     },
     "Desactivar": {
         "emoji": "🚫",
@@ -758,7 +759,7 @@ MODULES: Dict[str, Dict[str, Any]] = {
         "desc": "Borra los registros viejos del grupo: advertencias, actividad, filtros, notas, verificaciones o todo de una vez.",
         "commands": [
             ("/limpiar_bd", "Muestra botones para elegir qué borrar (con confirmación)."),
-            ("/limpiar_bd [qué]", "Borra directo: advertencias, stats, filtros, notas, verificaciones, feedback o todo."),
+            ("/limpiar_bd [qué]", "Borra directo: advertencias, stats, actividad, filtros, notas, verificaciones, feedback, comandos, bloqueos, listanegra, citas, afk, solicitudes, karma o todo."),
         ],
         "examples": "/limpiar_bd advertencias",
     },
@@ -801,7 +802,7 @@ MODULES: Dict[str, Dict[str, Any]] = {
     "Solicitudes de Unión": {
         "emoji": "🚪",
         "status": "done",
-        "desc": "Aprueba (o rechaza) de una sola vez a todos los que pidieron entrar al grupo. El bot registra cada solicitud de unión mientras está activo y los comandos las resuelven en lote, sin avisos intermedios (un solo mensaje al terminar). Los comandos de acción son solo para administradores; la sección la puede ver cualquiera con /solicitudes.",
+        "desc": "Aprueba o rechaza en lote todas las solicitudes de unión pendientes del grupo (con un solo resumen al terminar).",
         "commands": [
             ("/aceptar_todas", "Acepta de una vez todas las solicitudes pendientes del grupo. (Solo administradores)"),
             ("/rechazar_todas", "Rechaza de una vez todas las solicitudes pendientes. (Solo administradores)"),
@@ -877,7 +878,7 @@ MODULES: Dict[str, Dict[str, Any]] = {
         "status": "done",
         "desc": "Gestión rápida del grupo: admins y mensajes fijados.",
         "commands": [
-            ("/promover [título]", "Promueve a administrador al usuario (responde a su mensaje u indica su @usuario)."),
+            ("/promover [título]", "Promueve a administrador al usuario (responde a su mensaje o indica su @usuario)."),
             ("/degradar", "Le quita el rol de administrador."),
             ("/fijar", "Fija el mensaje al que respondes (silencioso; usa /fijar aviso para avisar)."),
             ("/desfijar", "Quita el mensaje fijado (o el respondido)."),
@@ -960,7 +961,7 @@ MODULES: Dict[str, Dict[str, Any]] = {
             ("/silenciar [duración] [motivo]", "Le quita el permiso de escribir. Sin duración es permanente."),
             ("/quitar_silencio", "Le devuelve el permiso de escribir."),
         ],
-        "examples": "/silenciar 1d spam\n/banear 7d publicidad constante",
+        "examples": "/silenciar 30m flood\n/silenciar 1d spam\n/banear 7d publicidad constante\nDuraciones: 30s, 15m, 2h, 1d, 1w",
     },
     "NSFW": {
         "emoji": "🔞",
@@ -994,7 +995,7 @@ MODULES: Dict[str, Dict[str, Any]] = {
     "Notas": {
         "emoji": "📝",
         "status": "done",
-        "desc": "Guarda información importante del grupo y recuperala cuando la necesites. Soporta botones: [Etiqueta](buttonurl://https://enlace)",
+        "desc": "Guarda información importante del grupo y recupérala cuando la necesites. Soporta botones: [Etiqueta](buttonurl://https://enlace)",
         "commands": [
             ("/guardar [nombre] [texto]", "Guarda una nota. Si respondes a un mensaje, guarda ese mensaje."),
             ("/nota [nombre]", "Muestra la nota guardada (con sus botones, si tiene)."),
@@ -1032,8 +1033,9 @@ MODULES: Dict[str, Dict[str, Any]] = {
         "commands": [
             ("/afk", "Te marca como ausente."),
             ("/afk <motivo>", "Te marca como ausente con un motivo."),
-            ("brb", "Atajo: te pone AFK sin comando (acepta motivo: brb comiendo)."),
-            ("Responder a sticker/GIF/foto", "Con /afk, ese archivo será tu pantalla de ausencia."),
+            ("/afk (respondiendo a sticker/GIF/foto)", "Usa ese archivo como pantalla de ausencia (acepta motivo)."),
+            ("brb", "Activa AFK automáticamente sin comando."),
+            ("brb <motivo>", "Activa AFK sin comando y añade un motivo."),
         ],
         "examples": "/afk\n/afk vuelvo en 10\nbrb",
     },
@@ -1097,6 +1099,16 @@ MODULES: Dict[str, Dict[str, Any]] = {
             ("/traducir idiomas", "Lista los idiomas disponibles para traducir."),
         ],
         "examples": "/traducir en Hola, ¿cómo estás?",
+    },
+    "Karma": {
+        "emoji": "✨",
+        "status": "done",
+        "desc": "Sistema de reputación del grupo. Responde a otro miembro con +1, ++, 👍, ❤️ o «gracias» para darle un punto de karma (cooldown de 60 s por pareja).",
+        "commands": [
+            ("/karma", "Muestra tus puntos y puesto (o los del usuario al que respondes)."),
+            ("/topkarma", "Ranking Top 10 de los miembros con más karma del grupo."),
+        ],
+        "examples": "/karma\n/topkarma",
     },
     "Ranking": {
         "emoji": "🏆",
@@ -1171,7 +1183,7 @@ FUNCTION_PAGES: List[List[str]] = [
     ],
     [
         "Información", "Notas", "Filtros", "Idioma", "Traductor", "Citas", "AFK",
-        "Stickers", "Ranking", "Fuentes",
+        "Stickers", "Ranking", "Karma", "Fuentes",
         "Limpiar BD", "Desarrolladores", "Feedback",
     ],
     [
