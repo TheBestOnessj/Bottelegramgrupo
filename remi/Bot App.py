@@ -9272,9 +9272,10 @@ async def on_afk_message(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
 # media vida en arrancar. Ahora empieza al momento y va avanzando.
 # Mientras trabaja el bot solo mantiene UN aviso (con el progreso) y al final lo
 # cambia por el resumen, para no llenar el grupo de mensajes.
-JOIN_REQUEST_DELAY = 3.0         # s entre solicitudes (las pausas manda el límite de Telegram)
-JOIN_REQUEST_MAX_ROWS = 250      # registros comprobados como mucho en cada ejecución
-JOIN_REQUEST_PROGRESS_EVERY = 25 # cada cuántas se refresca el aviso de «en curso»
+JOIN_REQUEST_DELAY = 0.25        # pausa entre tandas (s); sube sola si hay flood
+JOIN_REQUEST_CONCURRENCY = 5     # solicitudes en paralelo por tanda (seguro ante flood)
+JOIN_REQUEST_MAX_ROWS = 1000     # registros comprobados como mucho en cada ejecución
+JOIN_REQUEST_PROGRESS_EVERY = 50 # cada cuántas se refresca el aviso de «en curso»
 JOIN_REQUEST_LOG_WINDOW = 60     # ventana para agrupar los avisos al canal de logs
 JOIN_REQUEST_CLEAN_DAYS = 30     # días que se guardan las solicitudes ya resueltas
 
@@ -9285,6 +9286,7 @@ _join_batches: Dict[int, Any] = {}
 # dos administradores (o dos comandos seguidos) intenten iniciar el mismo lote.
 # Un set evita la ventana de carrera sin mantener locks por chat en memoria.
 _join_batch_starting: set[int] = set()
+_join_cancel: set[int] = set()
 _join_progress: Dict[int, Dict[str, int]] = {}
 _join_log_state: Dict[int, Dict[str, int]] = {}
 
@@ -9337,7 +9339,8 @@ async def on_chat_join_request(update: Update, context: ContextTypes.DEFAULT_TYP
         or str(user.id)
     )
     # Si el usuario vuelve a pedir acceso, su solicitud vuelve a quedar pendiente.
-    db.execute(
+    await asyncio.to_thread(
+        db.execute,
         """
         INSERT INTO join_requests (chat_id, user_id, user_name, username, requested_at, status)
         VALUES (%s, %s, %s, %s, %s, 'pending')
@@ -9349,7 +9352,7 @@ async def on_chat_join_request(update: Update, context: ContextTypes.DEFAULT_TYP
         """,
         (chat.id, user.id, name, user.username or "", int(time.time())),
     )
-    remember_chat_title(chat.id, chat.title or "")
+    await asyncio.to_thread(remember_chat_title, chat.id, chat.title or "")
     logger.info("Solicitud de unión de %s (%s) en el chat %s", user.id, name, chat.id)
 
     # Aviso agrupado al canal de registros: como mucho uno por minuto y con el
@@ -9381,7 +9384,13 @@ async def _falta_permiso_invitar(bot, chat_id: int) -> str:
         estado = getattr(miembro, "status", "")
     except Exception as exc:  # noqa: BLE001 — la comprobación nunca bloquea
         bajo = str(exc).lower()
-        if "admin" in bajo or "not enough rights" in bajo:
+        if (
+            "admin" in bajo
+            or "not enough rights" in bajo
+            or "forbidden" in bajo
+            or "kicked" in bajo
+            or "chat not found" in bajo
+        ):
             return _SIN_ADMIN_SOLUCION
         return ""
     if estado in ("creator", "administrator"):
@@ -9412,6 +9421,11 @@ _ERRORES_CUENTA = (
     "hide_requester_missing",
     "requester missing",
     "requester is missing",
+    "invite_hash_expired",
+    "request not found",
+    "no join request",
+    "user_not_participant",
+    "user_privacy_restricted",
 )
 
 
@@ -9475,7 +9489,12 @@ async def _apply_join_request(bot, chat_id: int, user_id: int, approve: bool) ->
             # python-telegram-bot puede "prettificarlos"; se compara en
             # minúsculas contemplando ambas formas.
             bajo = str(exc).lower()
-            if "already_participant" in bajo or "already participant" in bajo:
+            if (
+                "already_participant" in bajo
+                or "already participant" in bajo
+                or "already a member" in bajo
+                or "already member" in bajo
+            ):
                 return "ya_estaba"  # ya entró por otra vía
             if _es_error_permiso(bajo):
                 return f"sin_permiso:{exc}"
@@ -9503,16 +9522,47 @@ async def _apply_join_request(bot, chat_id: int, user_id: int, approve: bool) ->
     return "error: sin resultado"
 
 
-async def _aviso_progreso(ack, gerundio: str, hechas: int, total: int) -> None:
+def _join_cancel_keyboard(chat_id: int) -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup(
+        [[InlineKeyboardButton("🛑 Cancelar lote", callback_data=f"jrcancel:{chat_id}")]]
+    )
+
+
+async def _aviso_progreso(
+    ack, gerundio: str, hechas: int, por_lote: int, total: int, chat_id: int
+) -> None:
     """Refresca el aviso de «en curso» para que se vea que el lote avanza."""
+    extra = f" (de {total} pendientes)" if total > por_lote else ""
     try:
         await ack.edit_text(
             f"⏳ Sigo {gerundio} las solicitudes de unión… "
-            f"<b>{hechas}/{total}</b> comprobadas.",
+            f"<b>{hechas}/{por_lote}</b> comprobadas{extra}.",
             parse_mode=ParseMode.HTML,
+            reply_markup=_join_cancel_keyboard(chat_id),
         )
     except Exception:  # noqa: BLE001 — el aviso de progreso es opcional
         pass
+
+
+async def on_join_batch_cancel(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """Callback del botón 'Cancelar lote' para detener /aceptar_todas o /rechazar_todas."""
+    query = update.callback_query
+    if not query or not query.data:
+        return
+    if not await is_user_admin(update, context):
+        await query.answer("Solo los administradores pueden cancelar el lote.", show_alert=True)
+        return
+    try:
+        chat_id = int(query.data.split(":", 1)[1])
+    except (IndexError, ValueError):
+        await query.answer()
+        return
+    tarea = _join_batches.get(chat_id)
+    if tarea is None or tarea.done():
+        await query.answer("No hay ningún lote en curso.")
+        return
+    _join_cancel.add(chat_id)
+    await query.answer("Cancelando lote… Se guardará el progreso actual.")
 
 
 async def _process_join_requests(
@@ -9533,6 +9583,7 @@ async def _process_join_requests(
     estado = "approved" if approve else "declined"
     verbo = "aprobar" if approve else "rechazar"
     gerundio = "aprobando" if approve else "rechazando"
+    cmd_nombre = "/aceptar_todas" if approve else "/rechazar_todas"
     ok = 0
     ya_dentro = 0
     caducadas = 0
@@ -9542,6 +9593,7 @@ async def _process_join_requests(
     motivo_permiso = ""
     abortado = ""
     flood = ""
+    cancelado = False
     revisadas = 0
     inicio = time.time()
     progreso = _join_progress.setdefault(chat.id, {"total": total, "hechas": 0})
@@ -9573,64 +9625,85 @@ async def _process_join_requests(
     error_lote = ""
     resueltas: List[Tuple[int, str]] = []
     pausa = JOIN_REQUEST_DELAY
+    concurrencia = JOIN_REQUEST_CONCURRENCY
     por_lote = min(len(rows), JOIN_REQUEST_MAX_ROWS)
+    ultimo_progreso = 0
+    idx = 0
     try:
-        for row in rows[:por_lote]:
-            resultado = await _apply_join_request(bot, chat.id, row["user_id"], approve)
-            revisadas += 1
-            user_id = row["user_id"]
-            name = html.escape(str(row.get("user_name") or user_id))
-            if resultado == "ok":
-                ok += 1
-                seguidos_permiso = 0
-                resueltas.append((user_id, estado))
-            elif resultado == "ya_estaba":
-                ya_dentro += 1
-                seguidos_permiso = 0
-                resueltas.append((user_id, "approved"))
-            elif resultado == "caducada":
-                # La solicitud ya no existe: se descarta y se saca del recuento
-                # para que /solicitudes deje de contarla.
-                caducadas += 1
-                seguidos_permiso = 0
-                resueltas.append((user_id, "stale"))
-            elif resultado.startswith("sin_permiso"):
-                # Problema del BOT (permisos), no de esta solicitud: queda
-                # pendiente. Solo se corta el lote si es sistemático (varias
-                # seguidas); si es un caso suelto, se salta y se sigue.
-                seguidos_permiso += 1
-                motivo_permiso = resultado.split(":", 1)[1]
-            elif resultado.startswith("flood:"):
-                # Telegram está limitando las acciones ahora mismo: mejor parar
-                # aquí y repetir el comando más tarde. Todo queda guardado.
-                flood = resultado.split(":", 1)[1]
+        while idx < por_lote:
+            if chat.id in _join_cancel:
+                cancelado = True
                 break
-            else:
-                seguidos_permiso = 0
-                fallos.append(name)
-                detalle = resultado.split(":", 1)[1] if ":" in resultado else resultado
-                if len(detalles) < 3 and detalle not in detalles:
-                    detalles.append(detalle)
-                logger.warning(
-                    "No pude %s la solicitud de %s en %s: %s",
-                    verbo, user_id, chat.id, resultado,
-                )
-            if len(resueltas) >= 5:  # la BD se actualiza por tandas, no una a una
+            tanda = rows[idx : min(idx + concurrencia, por_lote)]
+            idx += len(tanda)
+            resultados = await asyncio.gather(
+                *[
+                    _apply_join_request(bot, chat.id, row["user_id"], approve)
+                    for row in tanda
+                ],
+                return_exceptions=False,
+            )
+            cortar = False
+            for row, resultado in zip(tanda, resultados):
+                revisadas += 1
+                user_id = row["user_id"]
+                name = html.escape(str(row.get("user_name") or user_id))
+                if resultado == "ok":
+                    ok += 1
+                    seguidos_permiso = 0
+                    resueltas.append((user_id, estado))
+                elif resultado == "ya_estaba":
+                    ya_dentro += 1
+                    seguidos_permiso = 0
+                    resueltas.append((user_id, "approved"))
+                elif resultado == "caducada":
+                    # La solicitud ya no existe: se descarta y se saca del recuento
+                    # para que /solicitudes deje de contarla.
+                    caducadas += 1
+                    seguidos_permiso = 0
+                    resueltas.append((user_id, "stale"))
+                elif resultado.startswith("sin_permiso"):
+                    # Problema del BOT (permisos), no de esta solicitud: queda
+                    # pendiente. Solo se corta el lote si es sistemático (varias
+                    # seguidas); si es un caso suelto, se salta y se sigue.
+                    seguidos_permiso += 1
+                    motivo_permiso = resultado.split(":", 1)[1]
+                elif resultado.startswith("flood:"):
+                    # Telegram está limitando las acciones: bajamos velocidad y
+                    # guardamos lo resuelto hasta aquí para continuar seguro.
+                    concurrencia = 1
+                    pausa = min(pausa * 2.0, 3.0)
+                    flood = resultado.split(":", 1)[1]
+                    cortar = True
+                    break
+                else:
+                    seguidos_permiso = 0
+                    fallos.append(name)
+                    detalle = resultado.split(":", 1)[1] if ":" in resultado else resultado
+                    if len(detalles) < 3 and detalle not in detalles:
+                        detalles.append(detalle)
+                    logger.warning(
+                        "No pude %s la solicitud de %s en %s: %s",
+                        verbo, user_id, chat.id, resultado,
+                    )
+                if seguidos_permiso >= 3:  # sistemático: seguir solo gastaría llamadas
+                    abortado = motivo_permiso
+                    cortar = True
+                    break
+            if len(resueltas) >= 25:  # menos commits hacia Supabase/PostgreSQL
                 await _marcar(resueltas)
                 resueltas = []
             progreso["hechas"] = revisadas
-
-            if seguidos_permiso >= 3:  # sistemático: seguir solo gastaría llamadas
-                abortado = motivo_permiso
+            if cortar:
                 break
             if (
                 ack is not None
-                and revisadas % JOIN_REQUEST_PROGRESS_EVERY == 0
+                and revisadas - ultimo_progreso >= JOIN_REQUEST_PROGRESS_EVERY
                 and revisadas < por_lote
             ):
-                await _aviso_progreso(ack, gerundio, revisadas, por_lote)
-            # No hace falta esperar después de la última solicitud del lote.
-            if revisadas < por_lote:
+                ultimo_progreso = revisadas
+                await _aviso_progreso(ack, gerundio, revisadas, por_lote, total, chat.id)
+            if idx < por_lote:
                 await asyncio.sleep(pausa)
     except Exception as exc:  # noqa: BLE001 — el resumen se manda SIEMPRE
         error_lote = str(exc) or type(exc).__name__
@@ -9662,12 +9735,18 @@ async def _process_join_requests(
             f"❌ {len(fallos)} fallaron por otros motivos (quedan pendientes)."
         )
     if detalles:
-        lineas.append("<i>Detalle: " + " · ".join(html.escape(d) for d in detalles) + "</i>")
+        det_txt = " · ".join(html.escape(d[:160]) for d in detalles)
+        lineas.append(f"<i>Detalle: {det_txt}</i>")
+    if cancelado:
+        lineas.append(
+            f"🛑 <b>Lote cancelado</b> por un administrador tras comprobar "
+            f"{revisadas} de {total}. Lo pendiente queda <b>guardado</b>."
+        )
     if flood:
         lineas.append(
             f"⏸️ <b>Telegram está limitando las acciones</b> ahora mismo (pide "
             f"esperar {flood}s). He comprobado {revisadas} de {total}; repite "
-            "<code>/aceptar_todas</code> en unos minutos y sigue solo. "
+            f"<code>{cmd_nombre}</code> en unos minutos y sigue solo. "
             "Lo pendiente queda <b>guardado</b>."
         )
     if abortado:
@@ -9675,24 +9754,24 @@ async def _process_join_requests(
             "🔑 <b>Se detuvo el lote</b>: Telegram rechaza las aprobaciones por un "
             "problema de permisos.\n"
             "👉 Comprueba que sigo siendo administrador con "
-            "<b>«Invitar usuarios mediante enlaces»</b> y repite "
-            "<code>/aceptar_todas</code>; lo pendiente queda <b>guardado</b>."
+            f"<b>«Invitar usuarios mediante enlaces»</b> y repite "
+            f"<code>{cmd_nombre}</code>; lo pendiente queda <b>guardado</b>."
         )
-        lineas.append(f"<i>Detalle de Telegram: {html.escape(abortado)}</i>")
+        lineas.append(f"<i>Detalle de Telegram: {html.escape(abortado[:180])}</i>")
         diag = await _diagnostico_invitar(bot, chat.id)
         if diag:
             lineas.append(diag)
-    if revisadas < total:
+    if revisadas < total and not cancelado:
         lineas.append(
-            f"ℹ️ He comprobado {revisadas} de {total} registros. Si crees que "
-            "queda alguna pendiente, repite <code>/aceptar_todas</code>: sigue "
-            "con los más antiguos y descarta los que ya no existan."
+            f"ℹ️ He comprobado {revisadas} de {total} registros. Repite "
+            f"<code>{cmd_nombre}</code> para seguir con el resto "
+            "(empieza por los más antiguos y descarta los que ya no existan)."
         )
     if error_lote:
         lineas.append(f"⚠️ El lote se interrumpió: <i>{html.escape(error_lote[:120])}</i>")
     # El aviso de «en curso» se convierte en el resumen (un solo mensaje para
     # todo el lote); si la edición falla, se manda con reintentos y respaldos.
-    resumen = "\n".join(lineas)
+    resumen = "\n".join(lineas)[:4000]
     entregado = False
     if ack is not None:
         try:
@@ -9772,10 +9851,11 @@ async def _start_join_batch(
         if not rows:
             await reply_html(
                 msg,
-                "ℹ️ No hay solicitudes de unión pendientes en este grupo.\n\n"
-                "<i>El bot registra las solicitudes que llegan mientras está activo; "
-                "las que lleguen ahora podrás aprobarlas todas con "
-                "<code>/aceptar_todas</code>.</i>",
+                "ℹ️ No hay solicitudes de unión registradas como pendientes en este grupo.\n\n"
+                "<i>Ten en cuenta que Telegram no permite consultar solicitudes enviadas "
+                "antes de que el bot estuviera en el grupo (o mientras estuvo apagado). "
+                "Verifica además que el bot tenga el permiso "
+                "<b>«Invitar usuarios mediante enlaces»</b>.</i>",
             )
             return None
 
@@ -9802,11 +9882,16 @@ async def _start_join_batch(
                 reply_parameters=ReplyParameters(
                     message_id=msg.message_id, allow_sending_without_reply=True
                 ),
+                reply_markup=_join_cancel_keyboard(chat.id),
                 rate_limit_args="urgente",
             )
         except Exception:  # noqa: BLE001 — el lote no depende del aviso
             try:
-                ack = await msg.reply_text(texto_ack, parse_mode=ParseMode.HTML)
+                ack = await msg.reply_text(
+                    texto_ack,
+                    parse_mode=ParseMode.HTML,
+                    reply_markup=_join_cancel_keyboard(chat.id),
+                )
             except Exception:  # noqa: BLE001
                 ack = None
 
@@ -9827,6 +9912,7 @@ async def _start_join_batch(
             if _join_batches.get(cid) is t:
                 _join_batches.pop(cid, None)
             _join_progress.pop(cid, None)
+            _join_cancel.discard(cid)
             if not t.cancelled() and t.exception() is not None:
                 logger.error("El lote de solicitudes de %s falló: %s", cid, t.exception())
 
@@ -12692,6 +12778,7 @@ async def main() -> None:
 
     # Solicitudes de unión: el bot las registra para poder aprobarlas en lote.
     application.add_handler(ChatJoinRequestHandler(on_chat_join_request))
+    application.add_handler(CallbackQueryHandler(on_join_batch_cancel, pattern=r"^jrcancel:-?\d+$"))
 
     # Reportes de testers: /feedback · /sugerir · /bug
     application.add_handler(
@@ -12943,8 +13030,9 @@ async def main() -> None:
     # Sin allowed_updates Telegram no envía las solicitudes de unión
     # (chat_join_request); al declararlas mantenemos todo lo que el bot ya
     # recibía y sumamos las solicitudes de unión.
+    drop_pending = os.getenv("DROP_PENDING_UPDATES", "false").strip().lower() in ("1", "true", "yes")
     await application.updater.start_polling(
-        drop_pending_updates=True,
+        drop_pending_updates=drop_pending,
         allowed_updates=[
             "message",
             "edited_message",
