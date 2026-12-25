@@ -1672,7 +1672,7 @@ async def cmd_start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     caption = build_welcome_text(user.first_name if user else None)
     markup = build_start_keyboard(context.bot.username)
 
-    if WELCOME_VIDEO_PATH and os.path.exists(WELCOME_VIDEO_PATH):
+    if WELCOME_VIDEO_PATH and os.path.exists(WELCOME_VIDEO_PATH) and os.path.getsize(WELCOME_VIDEO_PATH) > 100:
         try:
             with open(WELCOME_VIDEO_PATH, "rb") as video_file:
                 await msg.reply_video(
@@ -2165,7 +2165,10 @@ async def _moderate(
         await msg.reply_text("⛔ Ese usuario es administrador; no puedo sancionarlo.")
         return
 
-    duration, reason = split_duration_and_reason(rest)
+    if action in ("ban", "mute"):
+        duration, reason = split_duration_and_reason(rest)
+    else:
+        duration, reason = None, rest.strip()
     until = build_until_date(duration)
     dur_txt = t(chat.id, "dur_for", dur=format_duration(duration)) if duration else ""
     motivo_txt = t(chat.id, "reason_line", reason=html.escape(reason)) if reason else ""
@@ -2180,7 +2183,15 @@ async def _moderate(
             text = t(chat.id, "unbanned", name=name)
         elif action == "kick":
             await chat.ban_member(target_id)
-            await chat.unban_member(target_id, only_if_banned=True)
+            try:
+                await chat.unban_member(target_id, only_if_banned=True)
+            except TelegramError as unban_exc:
+                logger.warning("Kick parcial en %s para %s (unban falló): %s", chat.id, target_id, unban_exc)
+                await asyncio.sleep(0.5)
+                try:
+                    await chat.unban_member(target_id, only_if_banned=True)
+                except TelegramError:
+                    logger.error("Usuario %s quedó baneado tras kick en %s", target_id, chat.id)
             text = t(chat.id, "kicked", name=name, reason=motivo_txt)
         elif action == "mute":
             await chat.restrict_member(
@@ -2196,7 +2207,11 @@ async def _moderate(
             "de banear o restringir miembros."
         )
         return
-    except BadRequest as exc:
+    except RetryAfter as exc:
+        wait_s = int(float(getattr(exc, "retry_after", 2) or 2))
+        await msg.reply_text(f"⏳ Telegram pidió esperar {wait_s}s. Intenta nuevamente.")
+        return
+    except (BadRequest, TelegramError) as exc:
         await reply_html(msg, f"No pude completar la acción: <i>{html.escape(str(exc))}</i>")
         return
 
@@ -2432,14 +2447,14 @@ async def cmd_purge(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     if not msg or not chat or chat.type == ChatType.PRIVATE:
         return
     if msg.reply_to_message:
-        start = msg.reply_to_message.message_id
+        start = max(msg.reply_to_message.message_id, msg.message_id - 200)
     elif context.args and context.args[0].isdigit():
         start = msg.message_id - max(1, min(int(context.args[0]), 200))
     else:
         await reply_html(
             msg,
             "🧹 Uso: <code>/limpiar 10</code> o responde a un mensaje con "
-            "<code>/limpiar</code> para borrar desde ahí.",
+            "<code>/limpiar</code> para borrar desde ahí (máximo 200).",
         )
         return
 
@@ -2450,7 +2465,17 @@ async def cmd_purge(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         try:
             await chat.delete_messages(chunk)
             deleted += len(chunk)
-        except BadRequest as exc:
+        except Forbidden:
+            await chat.send_message("⛔ No tengo permisos para borrar mensajes en este grupo.")
+            return
+        except RetryAfter as exc:
+            await asyncio.sleep(float(getattr(exc, "retry_after", 1) or 1) + 0.5)
+            try:
+                await chat.delete_messages(chunk)
+                deleted += len(chunk)
+            except TelegramError:
+                pass
+        except (BadRequest, TelegramError) as exc:
             logger.warning("Fallo lote de %s mensajes (%s); reintentando uno a uno", len(chunk), exc)
             for mid in chunk:
                 try:
@@ -2458,7 +2483,13 @@ async def cmd_purge(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
                     deleted += 1
                 except TelegramError:
                     pass
-    await msg.reply_text(f"🧹 Se eliminaron <b>{deleted}</b> mensajes.", parse_mode=ParseMode.HTML)
+    try:
+        await chat.send_message(
+            f"🧹 Se eliminaron <b>{deleted}</b> mensajes.",
+            parse_mode=ParseMode.HTML,
+        )
+    except TelegramError:
+        pass
 
 
 async def cmd_report(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -2517,15 +2548,18 @@ async def apply_warn(chat, user_id: int, name: str, reason: str) -> str:
     new_count = db.increment_warn(chat.id, user_id)
     motivo = t(chat.id, "reason_line", reason=html.escape(reason)) if reason else ""
     if new_count >= limit:
+        try:
+            await chat.ban_member(user_id)
+            try:
+                await chat.unban_member(user_id, only_if_banned=True)
+            except TelegramError as unban_exc:
+                logger.warning("Unban tras warn en %s para %s falló: %s", chat.id, user_id, unban_exc)
+        except TelegramError as exc:
+            return t(chat.id, "warn_kick_error", error=html.escape(str(exc)))
         db.execute(
             "DELETE FROM warns WHERE chat_id = %s AND user_id = %s",
             (chat.id, user_id),
         )
-        try:
-            await chat.ban_member(user_id)
-            await chat.unban_member(user_id, only_if_banned=True)
-        except (BadRequest, Forbidden) as exc:
-            return t(chat.id, "warn_kick_error", error=html.escape(str(exc)))
         return t(
             chat.id,
             "warn_limit_reached",
@@ -2749,7 +2783,10 @@ async def _spam_punish(chat, user, action: str, reason: str) -> None:
             )
         elif action == "expulsar":
             await chat.ban_member(user.id)
-            await chat.unban_member(user.id, only_if_banned=True)
+            try:
+                await chat.unban_member(user.id, only_if_banned=True)
+            except TelegramError as unban_exc:
+                logger.warning("Unban tras kick antispam en %s para %s falló: %s", chat.id, user.id, unban_exc)
             text = t(
                 chat.id, "spam_kicked", name=html.escape(name), reason=html.escape(reason)
             )
@@ -2760,11 +2797,15 @@ async def _spam_punish(chat, user, action: str, reason: str) -> None:
             )
         else:  # borrar (por defecto)
             text = t(chat.id, "spam_removed", reason=html.escape(reason))
-    except (BadRequest, Forbidden) as exc:
+    except TelegramError as exc:
         logger.warning("No pude sancionar (%s) en %s: %s", action, chat.id, exc)
         text = t(chat.id, "punish_error", error=html.escape(str(exc)))
-    notice = await _send_html(chat, text)
-    asyncio.create_task(_autodelete(notice, 8))
+    try:
+        notice = await _send_html(chat, text)
+        if notice is not None:
+            asyncio.create_task(_autodelete(notice, 8))
+    except TelegramError as exc:
+        logger.warning("No pude enviar aviso antispam en %s: %s", chat.id, exc)
 
 
 async def on_antispam(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -2801,11 +2842,15 @@ async def on_antispam(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
     if flood_limit > 0:
         window = max(2, int(settings.get("flood_window") or 10))
         key = (chat.id, user.id)
-        now = time.time()
+        now = time.monotonic()
         stamps = [t for t in _flood_state.get(key, []) if now - t < window]
         stamps.append(now)
         if len(stamps) > flood_limit:
             _flood_state.pop(key, None)
+            try:
+                await msg.delete()
+            except TelegramError:
+                pass
             await _spam_punish(
                 chat,
                 user,
@@ -3056,14 +3101,13 @@ async def cmd_blacklist_action(update: Update, context: ContextTypes.DEFAULT_TYP
 
 
 def _cleanup_rate_states() -> None:
-    now_wall = time.time()
+    now_mono = time.monotonic()
     for key in list(_flood_state.keys()):
-        stamps = [t for t in _flood_state[key] if now_wall - t < 3600]
+        stamps = [t for t in _flood_state[key] if now_mono - t < 3600]
         if stamps:
             _flood_state[key] = stamps
         else:
             _flood_state.pop(key, None)
-    now_mono = time.monotonic()
     for key in list(_action_cooldown.keys()):
         if now_mono - _action_cooldown[key] >= ACTION_COOLDOWN_SECONDS:
             _action_cooldown.pop(key, None)
@@ -3871,8 +3915,8 @@ async def start_member_verification(msg, chat, member, settings, bot) -> bool:
 
     try:
         await chat.restrict_member(member.id, permissions=MUTE_PERMISSIONS)
-    except TelegramError:
-        pass
+    except TelegramError as exc:
+        logger.warning("No pude restringir a %s en %s para verificación: %s", member.id, chat.id, exc)
 
     if reason == "channel":
         texto = t(
@@ -3899,11 +3943,15 @@ async def start_member_verification(msg, chat, member, settings, bot) -> bool:
             [InlineKeyboardButton(t(chat.id, "verify_human_btn"), callback_data=f"v:{member.id}")]
         ]
 
-    sent = await msg.reply_text(
-        texto,
-        parse_mode=ParseMode.HTML,
-        reply_markup=InlineKeyboardMarkup(botones),
-    )
+    try:
+        sent = await msg.reply_text(
+            texto,
+            parse_mode=ParseMode.HTML,
+            reply_markup=InlineKeyboardMarkup(botones),
+        )
+    except TelegramError as exc:
+        logger.warning("No pude enviar captcha en %s para %s: %s", chat.id, member.id, exc)
+        return False
     db.execute(
         """
         INSERT INTO verifications (chat_id, user_id, message_id, expires_at, kind)
@@ -3952,14 +4000,19 @@ async def handle_verify_callback(query, data: str, context) -> None:
         if canal and not await is_subscribed(context.bot, canal, user.id):
             await query.answer(t(cb_chat.id, "verify_alert_not_sub"), show_alert=True)
             return
+    try:
+        await unrestrict_user(context.bot, cb_chat.id, user.id)
+    except TelegramError as exc:
+        logger.warning("No pude quitar restricción a %s en %s: %s", user.id, cb_chat.id, exc)
+        await query.answer(
+            "No pude devolverte los permisos ahora mismo. Avisa a un admin.",
+            show_alert=True,
+        )
+        return
     db.execute(
         "DELETE FROM verifications WHERE chat_id = %s AND user_id = %s",
         (cb_chat.id, user.id),
     )
-    try:
-        await unrestrict_user(context.bot, cb_chat.id, user.id)
-    except TelegramError:
-        pass
     await query.answer(t(cb_chat.id, "verify_alert_ok"))
     try:
         await cb_msg.delete()
@@ -3996,20 +4049,26 @@ async def _expire_verifications() -> None:
             "DELETE FROM verifications WHERE chat_id = %s AND user_id = %s",
             (chat_id, user_id),
         )
+        kicked = False
         try:
             await bot_state.bot.ban_chat_member(chat_id, user_id)
-            await bot_state.bot.unban_chat_member(chat_id, user_id, only_if_banned=True)
-        except TelegramError:
-            pass
+            kicked = True
+            try:
+                await bot_state.bot.unban_chat_member(chat_id, user_id, only_if_banned=True)
+            except TelegramError:
+                pass
+        except TelegramError as exc:
+            logger.warning("No pude expulsar a %s en %s al expirar verificación: %s", user_id, chat_id, exc)
         if row.get("message_id"):
             try:
                 await bot_state.bot.delete_message(chat_id, int(row["message_id"]))
             except TelegramError:
                 pass
-        await log_event(
-            chat_id,
-            f"⏳ <code>{user_id}</code> fue expulsado: no completó la verificación a tiempo.",
-        )
+        if kicked:
+            await log_event(
+                chat_id,
+                f"⏳ <code>{user_id}</code> fue expulsado: no completó la verificación a tiempo.",
+            )
 
 # ==============================================================================
 # 17. AJUSTES DEL GRUPO (LOGS, MODO NOCTURNO, DESACTIVAR)
@@ -4153,9 +4212,9 @@ def _build_night_permissions(mode: str, block) -> ChatPermissions:
     return ChatPermissions(**flags)
 
 
-async def _set_group_muted(chat_id: int, muted: bool, saved: Optional[str] = None) -> None:
+async def _set_group_muted(chat_id: int, muted: bool, saved: Optional[str] = None) -> bool:
     if bot_state.bot is None:
-        return
+        return False
     try:
         if muted:
             chat = await bot_state.bot.get_chat(chat_id)
@@ -4179,8 +4238,10 @@ async def _set_group_muted(chat_id: int, muted: bool, saved: Optional[str] = Non
                 except Exception:
                     perms = None
             await bot_state.bot.set_chat_permissions(chat_id, perms or UNMUTE_PERMISSIONS)
+        return True
     except TelegramError as exc:
         logger.warning("Modo nocturno (%s) en %s: %s", muted, chat_id, exc)
+        return False
 
 
 # --- Asistente guiado del modo nocturno (botones) ---------------------------
@@ -4920,13 +4981,13 @@ async def _check_nightmodes() -> None:
         )
         active = int(row.get("nightmode_active") or 0)
         if night and not active:
-            await _set_group_muted(chat_id, True)
-            set_chat_setting(chat_id, nightmode_active=1)
-            await log_event(chat_id, "🌙 Modo nocturno: grupo silenciado hasta la mañana.")
+            if await _set_group_muted(chat_id, True):
+                set_chat_setting(chat_id, nightmode_active=1)
+                await log_event(chat_id, "🌙 Modo nocturno: grupo silenciado hasta la mañana.")
         elif not night and active:
-            await _set_group_muted(chat_id, False, row.get("saved_permissions") or "")
-            set_chat_setting(chat_id, nightmode_active=0)
-            await log_event(chat_id, "☀️ Buenos días: el grupo vuelve a estar abierto.")
+            if await _set_group_muted(chat_id, False, row.get("saved_permissions") or ""):
+                set_chat_setting(chat_id, nightmode_active=0)
+                await log_event(chat_id, "☀️ Buenos días: el grupo vuelve a estar abierto.")
 
 # ==============================================================================
 # ==============================================================================
@@ -5287,12 +5348,22 @@ async def cmd_federacion(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
             "SELECT user_id FROM stats WHERE chat_id = %s", (chat.id,)
         ):
             uid = int(row["user_id"])
-            if is_fed_banned(fed_id, uid):
+            if uid == context.bot.id or uid in SUDO_USERS or not is_fed_banned(fed_id, uid):
+                continue
+            try:
+                if await is_admin_member(chat, uid):
+                    continue
+                await context.bot.ban_chat_member(chat.id, uid)
+                aplicados += 1
+            except RetryAfter as exc:
+                await asyncio.sleep(float(getattr(exc, "retry_after", 1) or 1) + 0.5)
                 try:
                     await context.bot.ban_chat_member(chat.id, uid)
                     aplicados += 1
                 except TelegramError:
                     pass
+            except TelegramError:
+                pass
         extra = (
             f"\n🚫 Se aplicaron <b>{aplicados}</b> baneos ya existentes de la federación."
             if aplicados
@@ -5551,10 +5622,11 @@ async def cmd_fed_ban(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
         except TelegramError as exc:
             logger.info("Fed-ban no aplicado en %s: %s", chat_id, exc)
             fallidos.append(chat_id)
-        try:
-            await context.bot.send_message(chat_id, aviso, parse_mode=ParseMode.HTML)
-        except TelegramError:
-            pass
+        if chat_id in aplicados:
+            try:
+                await context.bot.send_message(chat_id, aviso, parse_mode=ParseMode.HTML)
+            except TelegramError:
+                pass
         await asyncio.sleep(0.05)
 
     resumen = (
@@ -6744,7 +6816,7 @@ def save_quote(chat_id: int, user_id: int, name: str, username: str, text: str) 
             ),
         )
     except Exception as exc:  # noqa: BLE001 — guardar citas es un extra
-        logger.debug("No pude guardar la cita: %s", exc)
+        logger.warning("No pude guardar la cita: %s", exc)
         return ""
     return qid
 
@@ -6760,6 +6832,8 @@ def set_quote_vote(qid: str, user_id: int, idx: int) -> List[int]:
     - Clic en el emoji ya votado → retira el voto.
     Devuelve los tres contadores actualizados.
     """
+    if not (0 <= idx < len(_QUOTE_REACTION_COLS)):
+        raise ValueError(f"Índice de reacción inválido: {idx}")
     row = db.fetchone(
         f"SELECT {', '.join(_QUOTE_REACTION_COLS)} FROM quotes WHERE id = %s", (qid,)
     )
@@ -8456,16 +8530,17 @@ def _sumar_contador(
 
 def flush_stats() -> None:
     global _stats_pending, _act_pending
-    if not _stats_pending:
+    if not _stats_pending and not _act_pending:
         return
-    pending, _stats_pending = _stats_pending, {}
-    for (chat_id, user_id), count in pending.items():
-        try:
-            _sumar_contador(
-                "stats", {"chat_id": chat_id, "user_id": user_id}, "messages", count
-            )
-        except Exception:  # noqa: BLE001 — un registro no debe romper el resto
-            logger.exception("No pude guardar la actividad del chat %s", chat_id)
+    if _stats_pending:
+        pending, _stats_pending = _stats_pending, {}
+        for (chat_id, user_id), count in pending.items():
+            try:
+                _sumar_contador(
+                    "stats", {"chat_id": chat_id, "user_id": user_id}, "messages", count
+                )
+            except Exception:  # noqa: BLE001 — un registro no debe romper el resto
+                logger.exception("No pude guardar la actividad del chat %s", chat_id)
     if _act_pending:
         pending_act, _act_pending = _act_pending, {}
         for (chat_id, user_id, day), (count, name) in pending_act.items():
@@ -9197,9 +9272,9 @@ async def on_afk_message(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
 # media vida en arrancar. Ahora empieza al momento y va avanzando.
 # Mientras trabaja el bot solo mantiene UN aviso (con el progreso) y al final lo
 # cambia por el resumen, para no llenar el grupo de mensajes.
-JOIN_REQUEST_DELAY = 3.0         # s entre solicitudes (las pausas manda el límite de Telegram)
-JOIN_REQUEST_MAX_ROWS = 250      # registros comprobados como mucho en cada ejecución
-JOIN_REQUEST_PROGRESS_EVERY = 25 # cada cuántas se refresca el aviso de «en curso»
+JOIN_REQUEST_DELAY = 0.8         # pausa inicial (s); sube sola si Telegram devuelve flood
+JOIN_REQUEST_MAX_ROWS = 500      # registros comprobados como mucho en cada ejecución
+JOIN_REQUEST_PROGRESS_EVERY = 20 # cada cuántas se refresca el aviso de «en curso»
 JOIN_REQUEST_LOG_WINDOW = 60     # ventana para agrupar los avisos al canal de logs
 JOIN_REQUEST_CLEAN_DAYS = 30     # días que se guardan las solicitudes ya resueltas
 
@@ -9210,6 +9285,7 @@ _join_batches: Dict[int, Any] = {}
 # dos administradores (o dos comandos seguidos) intenten iniciar el mismo lote.
 # Un set evita la ventana de carrera sin mantener locks por chat en memoria.
 _join_batch_starting: set[int] = set()
+_join_cancel: set[int] = set()
 _join_progress: Dict[int, Dict[str, int]] = {}
 _join_log_state: Dict[int, Dict[str, int]] = {}
 
@@ -9262,7 +9338,8 @@ async def on_chat_join_request(update: Update, context: ContextTypes.DEFAULT_TYP
         or str(user.id)
     )
     # Si el usuario vuelve a pedir acceso, su solicitud vuelve a quedar pendiente.
-    db.execute(
+    await asyncio.to_thread(
+        db.execute,
         """
         INSERT INTO join_requests (chat_id, user_id, user_name, username, requested_at, status)
         VALUES (%s, %s, %s, %s, %s, 'pending')
@@ -9274,7 +9351,7 @@ async def on_chat_join_request(update: Update, context: ContextTypes.DEFAULT_TYP
         """,
         (chat.id, user.id, name, user.username or "", int(time.time())),
     )
-    remember_chat_title(chat.id, chat.title or "")
+    await asyncio.to_thread(remember_chat_title, chat.id, chat.title or "")
     logger.info("Solicitud de unión de %s (%s) en el chat %s", user.id, name, chat.id)
 
     # Aviso agrupado al canal de registros: como mucho uno por minuto y con el
@@ -9306,7 +9383,13 @@ async def _falta_permiso_invitar(bot, chat_id: int) -> str:
         estado = getattr(miembro, "status", "")
     except Exception as exc:  # noqa: BLE001 — la comprobación nunca bloquea
         bajo = str(exc).lower()
-        if "admin" in bajo or "not enough rights" in bajo:
+        if (
+            "admin" in bajo
+            or "not enough rights" in bajo
+            or "forbidden" in bajo
+            or "kicked" in bajo
+            or "chat not found" in bajo
+        ):
             return _SIN_ADMIN_SOLUCION
         return ""
     if estado in ("creator", "administrator"):
@@ -9337,6 +9420,11 @@ _ERRORES_CUENTA = (
     "hide_requester_missing",
     "requester missing",
     "requester is missing",
+    "invite_hash_expired",
+    "request not found",
+    "no join request",
+    "user_not_participant",
+    "user_privacy_restricted",
 )
 
 
@@ -9400,7 +9488,12 @@ async def _apply_join_request(bot, chat_id: int, user_id: int, approve: bool) ->
             # python-telegram-bot puede "prettificarlos"; se compara en
             # minúsculas contemplando ambas formas.
             bajo = str(exc).lower()
-            if "already_participant" in bajo or "already participant" in bajo:
+            if (
+                "already_participant" in bajo
+                or "already participant" in bajo
+                or "already a member" in bajo
+                or "already member" in bajo
+            ):
                 return "ya_estaba"  # ya entró por otra vía
             if _es_error_permiso(bajo):
                 return f"sin_permiso:{exc}"
@@ -9428,16 +9521,47 @@ async def _apply_join_request(bot, chat_id: int, user_id: int, approve: bool) ->
     return "error: sin resultado"
 
 
-async def _aviso_progreso(ack, gerundio: str, hechas: int, total: int) -> None:
+def _join_cancel_keyboard(chat_id: int) -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup(
+        [[InlineKeyboardButton("🛑 Cancelar lote", callback_data=f"jrcancel:{chat_id}")]]
+    )
+
+
+async def _aviso_progreso(
+    ack, gerundio: str, hechas: int, por_lote: int, total: int, chat_id: int
+) -> None:
     """Refresca el aviso de «en curso» para que se vea que el lote avanza."""
+    extra = f" (de {total} pendientes)" if total > por_lote else ""
     try:
         await ack.edit_text(
             f"⏳ Sigo {gerundio} las solicitudes de unión… "
-            f"<b>{hechas}/{total}</b> comprobadas.",
+            f"<b>{hechas}/{por_lote}</b> comprobadas{extra}.",
             parse_mode=ParseMode.HTML,
+            reply_markup=_join_cancel_keyboard(chat_id),
         )
     except Exception:  # noqa: BLE001 — el aviso de progreso es opcional
         pass
+
+
+async def on_join_batch_cancel(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """Callback del botón 'Cancelar lote' para detener /aceptar_todas o /rechazar_todas."""
+    query = update.callback_query
+    if not query or not query.data:
+        return
+    if not await is_user_admin(update, context):
+        await query.answer("Solo los administradores pueden cancelar el lote.", show_alert=True)
+        return
+    try:
+        chat_id = int(query.data.split(":", 1)[1])
+    except (IndexError, ValueError):
+        await query.answer()
+        return
+    tarea = _join_batches.get(chat_id)
+    if tarea is None or tarea.done():
+        await query.answer("No hay ningún lote en curso.")
+        return
+    _join_cancel.add(chat_id)
+    await query.answer("Cancelando lote… Se guardará el progreso actual.")
 
 
 async def _process_join_requests(
@@ -9458,6 +9582,7 @@ async def _process_join_requests(
     estado = "approved" if approve else "declined"
     verbo = "aprobar" if approve else "rechazar"
     gerundio = "aprobando" if approve else "rechazando"
+    cmd_nombre = "/aceptar_todas" if approve else "/rechazar_todas"
     ok = 0
     ya_dentro = 0
     caducadas = 0
@@ -9467,6 +9592,7 @@ async def _process_join_requests(
     motivo_permiso = ""
     abortado = ""
     flood = ""
+    cancelado = False
     revisadas = 0
     inicio = time.time()
     progreso = _join_progress.setdefault(chat.id, {"total": total, "hechas": 0})
@@ -9501,6 +9627,9 @@ async def _process_join_requests(
     por_lote = min(len(rows), JOIN_REQUEST_MAX_ROWS)
     try:
         for row in rows[:por_lote]:
+            if chat.id in _join_cancel:
+                cancelado = True
+                break
             resultado = await _apply_join_request(bot, chat.id, row["user_id"], approve)
             revisadas += 1
             user_id = row["user_id"]
@@ -9526,8 +9655,9 @@ async def _process_join_requests(
                 seguidos_permiso += 1
                 motivo_permiso = resultado.split(":", 1)[1]
             elif resultado.startswith("flood:"):
-                # Telegram está limitando las acciones ahora mismo: mejor parar
-                # aquí y repetir el comando más tarde. Todo queda guardado.
+                # Telegram está limitando las acciones ahora mismo: aumentamos la
+                # pausa para próximos lotes y guardamos lo resuelto hasta aquí.
+                pausa = min(pausa * 1.5, 5.0)
                 flood = resultado.split(":", 1)[1]
                 break
             else:
@@ -9553,7 +9683,7 @@ async def _process_join_requests(
                 and revisadas % JOIN_REQUEST_PROGRESS_EVERY == 0
                 and revisadas < por_lote
             ):
-                await _aviso_progreso(ack, gerundio, revisadas, por_lote)
+                await _aviso_progreso(ack, gerundio, revisadas, por_lote, total, chat.id)
             # No hace falta esperar después de la última solicitud del lote.
             if revisadas < por_lote:
                 await asyncio.sleep(pausa)
@@ -9587,12 +9717,18 @@ async def _process_join_requests(
             f"❌ {len(fallos)} fallaron por otros motivos (quedan pendientes)."
         )
     if detalles:
-        lineas.append("<i>Detalle: " + " · ".join(html.escape(d) for d in detalles) + "</i>")
+        det_txt = " · ".join(html.escape(d[:160]) for d in detalles)
+        lineas.append(f"<i>Detalle: {det_txt}</i>")
+    if cancelado:
+        lineas.append(
+            f"🛑 <b>Lote cancelado</b> por un administrador tras comprobar "
+            f"{revisadas} de {total}. Lo pendiente queda <b>guardado</b>."
+        )
     if flood:
         lineas.append(
             f"⏸️ <b>Telegram está limitando las acciones</b> ahora mismo (pide "
             f"esperar {flood}s). He comprobado {revisadas} de {total}; repite "
-            "<code>/aceptar_todas</code> en unos minutos y sigue solo. "
+            f"<code>{cmd_nombre}</code> en unos minutos y sigue solo. "
             "Lo pendiente queda <b>guardado</b>."
         )
     if abortado:
@@ -9600,24 +9736,24 @@ async def _process_join_requests(
             "🔑 <b>Se detuvo el lote</b>: Telegram rechaza las aprobaciones por un "
             "problema de permisos.\n"
             "👉 Comprueba que sigo siendo administrador con "
-            "<b>«Invitar usuarios mediante enlaces»</b> y repite "
-            "<code>/aceptar_todas</code>; lo pendiente queda <b>guardado</b>."
+            f"<b>«Invitar usuarios mediante enlaces»</b> y repite "
+            f"<code>{cmd_nombre}</code>; lo pendiente queda <b>guardado</b>."
         )
-        lineas.append(f"<i>Detalle de Telegram: {html.escape(abortado)}</i>")
+        lineas.append(f"<i>Detalle de Telegram: {html.escape(abortado[:180])}</i>")
         diag = await _diagnostico_invitar(bot, chat.id)
         if diag:
             lineas.append(diag)
-    if revisadas < total:
+    if revisadas < total and not cancelado:
         lineas.append(
-            f"ℹ️ He comprobado {revisadas} de {total} registros. Si crees que "
-            "queda alguna pendiente, repite <code>/aceptar_todas</code>: sigue "
-            "con los más antiguos y descarta los que ya no existan."
+            f"ℹ️ He comprobado {revisadas} de {total} registros. Repite "
+            f"<code>{cmd_nombre}</code> para seguir con el resto "
+            "(empieza por los más antiguos y descarta los que ya no existan)."
         )
     if error_lote:
         lineas.append(f"⚠️ El lote se interrumpió: <i>{html.escape(error_lote[:120])}</i>")
     # El aviso de «en curso» se convierte en el resumen (un solo mensaje para
     # todo el lote); si la edición falla, se manda con reintentos y respaldos.
-    resumen = "\n".join(lineas)
+    resumen = "\n".join(lineas)[:4000]
     entregado = False
     if ack is not None:
         try:
@@ -9697,10 +9833,11 @@ async def _start_join_batch(
         if not rows:
             await reply_html(
                 msg,
-                "ℹ️ No hay solicitudes de unión pendientes en este grupo.\n\n"
-                "<i>El bot registra las solicitudes que llegan mientras está activo; "
-                "las que lleguen ahora podrás aprobarlas todas con "
-                "<code>/aceptar_todas</code>.</i>",
+                "ℹ️ No hay solicitudes de unión registradas como pendientes en este grupo.\n\n"
+                "<i>Ten en cuenta que Telegram no permite consultar solicitudes enviadas "
+                "antes de que el bot estuviera en el grupo (o mientras estuvo apagado). "
+                "Verifica además que el bot tenga el permiso "
+                "<b>«Invitar usuarios mediante enlaces»</b>.</i>",
             )
             return None
 
@@ -9727,11 +9864,16 @@ async def _start_join_batch(
                 reply_parameters=ReplyParameters(
                     message_id=msg.message_id, allow_sending_without_reply=True
                 ),
+                reply_markup=_join_cancel_keyboard(chat.id),
                 rate_limit_args="urgente",
             )
         except Exception:  # noqa: BLE001 — el lote no depende del aviso
             try:
-                ack = await msg.reply_text(texto_ack, parse_mode=ParseMode.HTML)
+                ack = await msg.reply_text(
+                    texto_ack,
+                    parse_mode=ParseMode.HTML,
+                    reply_markup=_join_cancel_keyboard(chat.id),
+                )
             except Exception:  # noqa: BLE001
                 ack = None
 
@@ -9752,6 +9894,7 @@ async def _start_join_batch(
             if _join_batches.get(cid) is t:
                 _join_batches.pop(cid, None)
             _join_progress.pop(cid, None)
+            _join_cancel.discard(cid)
             if not t.cancelled() and t.exception() is not None:
                 logger.error("El lote de solicitudes de %s falló: %s", cid, t.exception())
 
@@ -11521,6 +11664,7 @@ async def cmd_ia(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     ):
         await msg.reply_text("⏳ Espera unos segundos antes de preguntar otra vez.")
         return
+    prev_ts = _last_ia.get(user.id)
     _last_ia[user.id] = time.time()
     await _ia_action(msg, ChatAction.TYPING)
     try:
@@ -11528,6 +11672,10 @@ async def cmd_ia(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
             await ask_ai(pregunta, system=_ia_system(), max_tokens=1500)
         )
     except Exception as exc:  # noqa: BLE001 — la IA nunca debe romper el chat
+        if prev_ts is None:
+            _last_ia.pop(user.id, None)
+        else:
+            _last_ia[user.id] = prev_ts
         logger.warning("La IA no respondió en /ia: %s", exc)
         await reply_html(
             msg,
@@ -11536,7 +11684,11 @@ async def cmd_ia(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         return
     for parte in _ia_chunks(respuesta or "(no supe qué responder)"):
         await _ia_action(msg, ChatAction.TYPING)
-        await msg.reply_text(html.escape(parte), parse_mode=ParseMode.HTML)
+        try:
+            await msg.reply_text(html.escape(parte), parse_mode=ParseMode.HTML)
+        except TelegramError as exc:
+            logger.warning("No pude enviar respuesta de /ia en %s: %s", chat.id, exc)
+            break
 
 
 async def cmd_imagen(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -11563,11 +11715,16 @@ async def cmd_imagen(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None
     ):
         await msg.reply_text("⏳ Espera un poco antes de generar otra imagen.")
         return
+    prev_ts = _last_img.get(user.id)
     _last_img[user.id] = time.time()
     await _ia_action(msg, ChatAction.UPLOAD_PHOTO)
     try:
         data = await generate_image(prompt)
     except Exception as exc:  # noqa: BLE001
+        if prev_ts is None:
+            _last_img.pop(user.id, None)
+        else:
+            _last_img[user.id] = prev_ts
         logger.warning("No pude generar la imagen: %s", exc)
         await reply_html(
             msg,
@@ -12603,6 +12760,7 @@ async def main() -> None:
 
     # Solicitudes de unión: el bot las registra para poder aprobarlas en lote.
     application.add_handler(ChatJoinRequestHandler(on_chat_join_request))
+    application.add_handler(CallbackQueryHandler(on_join_batch_cancel, pattern=r"^jrcancel:-?\d+$"))
 
     # Reportes de testers: /feedback · /sugerir · /bug
     application.add_handler(
@@ -12854,8 +13012,9 @@ async def main() -> None:
     # Sin allowed_updates Telegram no envía las solicitudes de unión
     # (chat_join_request); al declararlas mantenemos todo lo que el bot ya
     # recibía y sumamos las solicitudes de unión.
+    drop_pending = os.getenv("DROP_PENDING_UPDATES", "false").strip().lower() in ("1", "true", "yes")
     await application.updater.start_polling(
-        drop_pending_updates=True,
+        drop_pending_updates=drop_pending,
         allowed_updates=[
             "message",
             "edited_message",
@@ -12906,7 +13065,16 @@ async def main() -> None:
             try:
                 await application.shutdown()
             finally:
-                await close_ai_session()
-                await runner.cleanup()
-                db.reset()
+                for coro, label in (
+                    (close_ai_session(), "close_ai_session"),
+                    (runner.cleanup(), "runner.cleanup"),
+                ):
+                    try:
+                        await coro
+                    except Exception:  # noqa: BLE001
+                        logger.exception("Error cerrando %s", label)
+                try:
+                    db.reset()
+                except Exception:  # noqa: BLE001
+                    logger.exception("Error cerrando la base de datos")
 
