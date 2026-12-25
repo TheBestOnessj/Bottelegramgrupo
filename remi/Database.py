@@ -40,7 +40,14 @@ class Database:
 
     def _pg_conn(self):
         if self._pg is None or self._pg.closed:
-            self._pg = psycopg.connect(self.db_url, row_factory=dict_row)
+            logger.info("Conectando a PostgreSQL (timeout 10s)...")
+            self._pg = psycopg.connect(
+                self.db_url,
+                row_factory=dict_row,
+                connect_timeout=10,
+                prepare_threshold=None,
+            )
+            logger.info("Conexión a PostgreSQL establecida.")
         return self._pg
 
     def _sqlite_conn(self):
